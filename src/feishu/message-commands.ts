@@ -10,6 +10,7 @@ import { buildCompactFailureCard, buildCompactSuccessCard } from "./compact-card
 import { debugLog } from "./debug.ts";
 import { loadConfig } from "./config.ts";
 import { handleConfigCommand } from "./config-command.ts";
+import { buildMcpStatusReport } from "./mcp-status.ts";
 import { buildRequirementListReply } from "./requirement-list.ts";
 import { getCommandList, parseBotCommand } from "./messages.ts";
 import { poolRootOf } from "./requirement-pool.ts";
@@ -187,6 +188,15 @@ export async function handleFeishuCommand(
         `上下文: ${ctxLine}`,
       ].join("\n"),
     );
+    return true;
+  }
+
+  if (command.name === "mcp") {
+    // 只读：读 settings/mcp.json + 对已启用 HTTP 端点做 GET 探测，无任何写操作。
+    // 工作区目录取 conversations.getStatus(key).cwd（与 /status 同源）。
+    const workspaceCwd = conversations.getStatus(key).cwd;
+    const report = await buildMcpStatusReport(workspaceCwd);
+    await transport.replyText(msg.messageId, report);
     return true;
   }
 

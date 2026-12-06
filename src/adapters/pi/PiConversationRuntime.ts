@@ -556,6 +556,36 @@ export class PiConversationRuntime implements ConversationRuntime {
     await next;
   }
 
+  async renameConversation(key: string, titleInput: string | undefined, onReply: (text: string) => Promise<void>) {
+    const title = (titleInput || "").replace(/\s+/g, " ").trim();
+    if (!title) {
+      await onReply("用法：/rename <简短任务名>\n例如：/rename 修复登录鉴权超时");
+      return;
+    }
+    if (this.activeRuns.has(key)) {
+      await onReply("当前还有进行中的处理，请稍等回复完成或先发送 /stop，再重命名会话。");
+      return;
+    }
+
+    const previous = this.previousTurn(key);
+    const next = previous.then(async () => {
+      const hasCached = this.sessions.has(key);
+      const sessionPath = this.state.sessions[key];
+      if (!hasCached && (!sessionPath || !existsSync(sessionPath))) {
+        await onReply("当前还没有活跃的会话记录，请先发送一条消息开始任务后再使用 /rename。");
+        return;
+      }
+      const session = await this.ensureSessionFresh(key);
+      session.setSessionName(title);
+      this.recordSessionFileStat(key, session.sessionFile);
+      await onReply(`已将当前会话重命名为：${title}`);
+    }).catch(async (error) => {
+      await onReply(`Pi error: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    this.queues.set(key, next);
+    await next;
+  }
+
   async listResumeSessions(key: string, scope: ResumeScope, page: number): Promise<ResumeSessionPage> {
     const sessions = await this.getResumeSessions(key, scope);
     const normalizedPage = Math.max(0, Math.floor(page));
@@ -1660,8 +1690,11 @@ function extractMessageText(message: any) {
     .trim();
 }
 
-function summarizeFirstMessage(text: string) {
-  const normalized = (text || "").replace(/\s+/g, " ").trim();
+export function summarizeFirstMessage(text: string) {
+  const stripped = (text || "")
+    .replace(/^\[飞书提出人\][^\r\n]*(?:\r?\n)+/, "")
+    .replace(/^\[飞书提出人\][^\r\n]*$/, "");
+  const normalized = stripped.replace(/\s+/g, " ").trim();
   if (!normalized) return "未命名会话";
   return normalized.length > 36 ? `${normalized.slice(0, 35)}...` : normalized;
 }

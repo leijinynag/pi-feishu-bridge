@@ -205,7 +205,7 @@ export function buildResumeCard(data: ResumeSessionPage) {
 
   for (const item of data.items) {
     const lines = [
-      `**${escapeMarkdown(item.title)}**${item.isCurrent ? " `当前使用中`" : ""}`,
+      `**${escapeMarkdown(item.title)}**${item.isCurrent ? " （当前使用中）" : ""}`,
       escapeMarkdown(item.subtitle),
       `更新时间：${escapeMarkdown(item.modifiedLabel)}`,
     ];

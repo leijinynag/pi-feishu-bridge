@@ -33,6 +33,7 @@ export type SlashCommandSpec = {
 export const FEISHU_SLASH_COMMANDS: SlashCommandSpec[] = [
   { command: "new", zh: "新建会话", en: "Start a new conversation" },
   { command: "resume", zh: "恢复历史会话", en: "Resume a previous conversation" },
+  { command: "rename", zh: "重命名当前会话（后接名称）", en: "Rename the current session" },
   { command: "model", zh: "切换模型", en: "Switch model" },
   { command: "thinking", zh: "调整思考强度", en: "Adjust thinking level" },
   { command: "workspace", zh: "切换工作区（后接绝对路径）", en: "Switch workspace (absolute path)" },

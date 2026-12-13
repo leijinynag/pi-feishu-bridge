@@ -10,6 +10,8 @@
  * 「进度怎么发」的元件定位、去重、节流都在这里。
  */
 import { debugLog } from "./debug.ts";
+import { buildStepPanel } from "./card-builder.ts";
+import type { ProgressStepDetail } from "./progress-note.ts";
 
 export type ProgressSnapshot = { title: string; body: string };
 
@@ -229,5 +231,165 @@ export class ElementTextChannel {
         error: e instanceof Error ? e.message : String(e),
       });
     }
+  }
+}
+
+/** 面板元件 ID：`st_1`、`st_2`（飞书要求字母开头、只含字母数字下划线、≤20 字符） */
+export function panelElementId(index: number): string {
+  return `st_${index + 1}`;
+}
+
+export type StepPanelsDeps = ProgressChannelDeps & {
+  /** 新面板插在哪个元件之前（运行卡是停止按钮）；返回 undefined 就追加到卡片末尾 */
+  insertBefore: () => string | undefined;
+  /** 最多建几个面板（默认 12：卡片 30KB / 200 元件的上限留余量） */
+  maxPanels?: number;
+  /** 面板通道彻底不可用时回调，调用方要退回 markdown 清单 */
+  onDisabled?: (reason: string) => void;
+};
+
+/**
+ * 每步一个折叠面板（**运行中也用**）。
+ *
+ * 为什么不再用 markdown 清单：飞书 markdown 的代码块只能整块铺开，跑 9 步就是 9 个
+ * 代码框，而 markdown 本身不支持折叠。CardKit 允许运行中新增组件
+ * （`POST /cards/:id/elements`），所以每结束一步就追加一个默认收起的面板：
+ * **收起只看一行（✅ bash · 12ms · 命令摘要），展开能看完整命令与输出**。
+ *
+ * 上限与降级：面板多了会撞卡片体积（200860）/ 元件数（300305）上限，撞到就
+ * disable 并回调 onDisabled，由调用方把清单退回 markdown —— 宁可丑，不能白刷。
+ */
+export class StepPanelsChannel {
+  private readonly deps: StepPanelsDeps;
+  private readonly maxPanels: number;
+  private source: (() => ProgressStepDetail[]) | undefined;
+  /** 已建出的面板个数（恒等于 steps 的前缀长度） */
+  private added = 0;
+  /** 已定格成终态的面板下标（不再重复 PUT） */
+  private readonly settled = new Set<number>();
+  private disabled = false;
+  private inFlight = false;
+
+  constructor(deps: StepPanelsDeps) {
+    this.deps = deps;
+    this.maxPanels = Math.max(1, deps.maxPanels ?? 12);
+  }
+
+  get enabled(): boolean {
+    return this.deps.enabled && !this.disabled;
+  }
+
+  get panelCount(): number {
+    return this.added;
+  }
+
+  setSource(source: (() => ProgressStepDetail[]) | undefined): void {
+    if (!this.deps.enabled) return;
+    this.source = source;
+  }
+
+  /** 一轮扫描：先给新步骤建面板，再把刚结束的面板换成终态 */
+  async tick(): Promise<void> {
+    if (!this.enabled || !this.deps.cardId() || this.inFlight) return;
+    const steps = this.source?.() ?? [];
+    if (steps.length === 0) return;
+    this.inFlight = true;
+    try {
+      while (this.added < steps.length && this.added < this.maxPanels) {
+        const index = this.added;
+        if (!(await this.addPanel(index, steps[index]))) return;
+        this.added += 1;
+        if (!steps[index].running) this.settled.add(index);
+      }
+      for (let index = 0; index < this.added; index += 1) {
+        if (this.settled.has(index)) continue;
+        const step = steps[index];
+        if (!step || step.running) continue;
+        if (!(await this.replacePanel(index, step))) return;
+        this.settled.add(index);
+      }
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  private async addPanel(index: number, step: ProgressStepDetail): Promise<boolean> {
+    const cardId = this.deps.cardId();
+    if (!cardId) return false;
+    const id = panelElementId(index);
+    const element = buildStepPanel(step, Date.now(), id);
+    const target = this.deps.insertBefore();
+    const payload: Record<string, unknown> = {
+      type: target ? "insert_before" : "append",
+      elements: JSON.stringify([element]),
+    };
+    if (target) payload.target_element_id = target;
+    return this.send("POST", `${cardId}/elements`, payload, id);
+  }
+
+  private async replacePanel(index: number, step: ProgressStepDetail): Promise<boolean> {
+    const cardId = this.deps.cardId();
+    if (!cardId) return false;
+    const id = panelElementId(index);
+    const element = buildStepPanel(step, Date.now(), id);
+    return this.send("PUT", `${cardId}/elements/${id}`, { element: JSON.stringify(element) }, id);
+  }
+
+  /** 发一条卡片操作；体积/元件数超限（重试也没用）就彻底 disable 并回调 */
+  private async send(
+    method: "POST" | "PUT",
+    path: string,
+    payload: Record<string, unknown>,
+    elementId: string,
+  ): Promise<boolean> {
+    const cardId = this.deps.cardId();
+    if (!cardId) return false;
+    try {
+      const token = await this.deps.getToken();
+      const seq = this.deps.nextSequence();
+      const res = await fetch(
+        `${this.deps.baseUrl()}/open-apis/cardkit/v1/cards/${path}`,
+        {
+          method,
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ ...payload, sequence: seq, uuid: `${cardId}_${elementId}_${seq}` }),
+        },
+      );
+      const text = await res.text();
+      // CardKit 的业务错误也是 HTTP 200，code 才是判据
+      let code = res.ok ? 0 : -res.status;
+      if (res.ok) {
+        try {
+          code = Number((JSON.parse(text) as { code?: number }).code ?? 0);
+        } catch {
+          code = 0;
+        }
+      }
+      if (code === 0) return true;
+      debugLog("feishu.cardkit.step_panel_error", {
+        elementId,
+        method,
+        status: res.status,
+        code,
+        body: text.slice(0, 200),
+      });
+      // 200860 卡片体积超限 / 300305 元件数超 200：继续加只会一直失败，退回 markdown
+      if (code === 200860 || code === 300305) this.disable("over_limit");
+      return false;
+    } catch (e) {
+      debugLog("feishu.cardkit.step_panel_throw", {
+        elementId,
+        method,
+        error: e instanceof Error ? e.message : String(e),
+      });
+      return false;
+    }
+  }
+
+  private disable(reason: string): void {
+    if (this.disabled) return;
+    this.disabled = true;
+    debugLog("feishu.cardkit.step_panels_disabled", { reason, added: this.added });
+    this.deps.onDisabled?.(reason);
   }
 }

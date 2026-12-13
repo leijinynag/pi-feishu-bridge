@@ -31,6 +31,14 @@ function tracker(mode: "off" | "steps" | "action" | "timeout", extra?: Record<st
   } as any);
 }
 
+/** 卡片里带 element_id 的内容元件（按钮不算，停止按钮的 id 固定为 stop） */
+function idsOf(card: any): string[] {
+  return (card?.body?.elements ?? [])
+    .filter((e: any) => e.tag !== "button")
+    .map((e: any) => e.element_id)
+    .filter(Boolean);
+}
+
 test("summarizeToolArgs 优先取 command/path，并压成单行", () => {
   assert.equal(summarizeToolArgs({ command: "rg -n   foo\n  src" }), "rg -n foo src");
   assert.equal(summarizeToolArgs({ path: "src/a.ts", offset: 1 }), "src/a.ts");
@@ -352,8 +360,8 @@ test("CardKit 卡把清单收进折叠面板，且排在 content 之前", () => 
     progressTitle: "执行过程（正在执行 bash）",
     streaming: true,
   });
-  // 运行卡里还有一个停止按钮（不带 element_id），先滤掉
-  const ids = card.body.elements.map((e: any) => e.element_id).filter(Boolean);
+  // 运行卡里还有一个停止按钮（element_id=stop），先滤掉，只看内容元件
+  const ids = idsOf(card);
   assert.deepEqual(ids, ["progress_panel", "content"]);
 
   const panel = card.body.elements[0];
@@ -374,21 +382,21 @@ test("progressCollapsed=false 时不包折叠面板（action / timeout 档只有
     progress: "⏳ bash  npm test",
     progressCollapsed: false,
   });
-  const ids = card.body.elements.map((e: any) => e.element_id).filter(Boolean);
+  const ids = idsOf(card);
   assert.deepEqual(ids, ["progress", "content"]);
   assert.equal(card.body.elements[0].tag, "markdown");
 });
 
 test("progress 传空串时插占位元件（否则后续 PUT 没地方落）", () => {
   const card: any = buildCardKitCardJson({ status: "running", body: "", key: "k1", progress: "" });
-  const ids = card.body.elements.map((e: any) => e.element_id).filter(Boolean);
+  const ids = idsOf(card);
   assert.deepEqual(ids, ["progress_panel", "content"]);
   assert.equal(card.body.elements[0].elements[0].content, " ");
 });
 
 test("progress 为 undefined 时不插元件（progressMode=off 零开销）", () => {
   const card: any = buildCardKitCardJson({ status: "running", body: "", key: "k1" });
-  const ids = card.body.elements.map((e: any) => e.element_id).filter(Boolean);
+  const ids = idsOf(card);
   assert.deepEqual(ids, ["content"]);
 });
 
@@ -398,7 +406,7 @@ test("终态卡保留定格清单", () => {
     body: "最终回复",
     progress: "✅ bash  npm test · 1.2s",
   });
-  const ids = card.body.elements.map((e: any) => e.element_id);
+  const ids = idsOf(card);
   assert.deepEqual(ids, ["progress_panel", "content"]);
 });
 

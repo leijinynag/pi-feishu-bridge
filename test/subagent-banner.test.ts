@@ -78,7 +78,10 @@ test("卡片建卡即预留 subagents 元件（否则 CardKit 后面 PUT 不上�
     progress: "",
     subagents: "",
   });
-  const ids = card.body.elements.map((el: any) => el.element_id).filter(Boolean);
+  const ids = card.body.elements
+    .filter((el: any) => el.tag !== "button")
+    .map((el: any) => el.element_id)
+    .filter(Boolean);
   assert.deepEqual(ids, ["subagents", "progress_panel", "content"]);
   assert.equal(card.body.elements[0].content, " ");
   // 不传就不插元件（旧行为不变）

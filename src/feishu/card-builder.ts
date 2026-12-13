@@ -12,6 +12,8 @@ export type ReplyCardStatus = "running" | "paused" | "answered" | "done" | "fail
 export type ReplyCardFinalStatus = "done" | "failed" | "stopped";
 
 export const STOP_ACTION = "pi_feishu_stop_task";
+/** 停止按钮的固定元件 ID：运行中追加的步骤面板要插在它前面 */
+export const STOP_BUTTON_ELEMENT_ID = "stop";
 const MAX_NOTE_CHARS = 96;
 const WAITING_TEXT = "正在回复…";
 const PAUSED_TEXT = "（已暂停，等你在选择题卡片上作答）";
@@ -32,7 +34,11 @@ const PANEL_OUTPUT_CHARS = 600;
  * 为什么要折叠：一道命令的完整入参 + 出参经常几百字，全铺开会把正文挤没；
  * 折叠后经验上「一眼看到的仍是清单」，想深究再点开，对应 DSH / Orca 那种 tool-call 卡片。
  */
-export function buildStepPanel(step: ProgressStepDetail, now: number = Date.now()): object {
+export function buildStepPanel(
+  step: ProgressStepDetail,
+  now: number = Date.now(),
+  elementId?: string,
+): object {
   const icon = step.aborted ? "⛔" : step.running ? "⏳" : step.awaiting ? "🛰" : step.ok ? "✅" : "❌";
   const cost = formatDuration(step.running || step.awaiting ? Math.max(0, now - 0) : step.ms);
   const summary = clip(step.summary || step.args.split("\n")[0] || "", 60);
@@ -45,6 +51,8 @@ export function buildStepPanel(step: ProgressStepDetail, now: number = Date.now(
   if (elements.length === 0) elements.push({ tag: "markdown", content: "（没有记录到入参 / 出参）" });
   return {
     tag: "collapsible_panel",
+    // 运行中就建出来的面板必须带 element_id，结束后要 PUT 同一个元件换成终态
+    ...(elementId ? { element_id: elementId } : {}),
     expanded: false,
     header: {
       title: { tag: "markdown", content: title },
@@ -87,6 +95,8 @@ export function buildStepPanels(steps: ProgressStepDetail[], now: number = Date.
 export function buildStopButton(key: string, runId?: string) {
   return {
     tag: "button",
+    // 固定 element_id：运行中新增的步骤面板要 insert_before 这个按钮（正文在面板上方）
+    element_id: STOP_BUTTON_ELEMENT_ID,
     type: "danger",
     text: { tag: "plain_text", content: "停止" },
     // 兼容旧 value 回调 + JSON 2.0 behaviors.callback

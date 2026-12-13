@@ -187,6 +187,8 @@ export class ReplyCard implements ReplyCardSink {
   private cardkit: CardKitStream | undefined;
   /** 工具执行过程清单；off 档也建一个但不能渲染，省得到处判空 */
   private readonly tracker: ProgressTracker;
+  /** steps 档是否走「每步一个折叠面板」通道（体积超限会回落成 false） */
+  private stepsAsPanels: boolean;
   /** 正在跑的子 agent；横幅只在流式卡上有元件，静态卡不展示 */
   private readonly subagents = new SubagentBanner(undefined, {
     // 后台委派真正跑完时才定格清单那一行，否则会提前显示「已完成」
@@ -215,6 +217,7 @@ export class ReplyCard implements ReplyCardSink {
     this.target = typeof target === "string" ? { replyToMessageId: target } : target;
     this.transport = transport;
     this.streamOpts = resolveStreamOptions(streamOptions);
+    this.stepsAsPanels = this.streamOpts.progressMode === "steps";
     this.tracker = new ProgressTracker({
       mode: this.streamOpts.progressMode,
       maxLines: this.streamOpts.progressMaxLines,
@@ -261,11 +264,18 @@ export class ReplyCard implements ReplyCardSink {
           title: this.title,
           note: this.note,
           progressEnabled: progressNeedsElement(this.streamOpts.progressMode),
+          // steps 档：清单改由「每步一个折叠面板」承载（收起一行、展开看全命令与出参）
+          stepPanels: this.stepsAsPanels,
+          onStepPanelsDisabled: (reason) => {
+            // 卡片体积/元件数超限：退回 markdown 清单，别让过程凭空消失
+            debugLog("feishu.reply_card.step_panels_fallback", { reason });
+            this.stepsAsPanels = false;
+          },
           // 横幅跟着流式卡走：没流式就没预留元件，PUT 不上去
           subagentsEnabled: true,
           // steps / smart 档清单有多行，收进折叠面板；action / timeout 档只有一行，展开更直接
-          progressCollapsed:
-            this.streamOpts.progressMode === "steps" || this.streamOpts.progressMode === "smart",
+          // steps 档不用外层折叠面板了（每步自己就是一个面板），smart 档仍然收起来
+          progressCollapsed: this.streamOpts.progressMode === "smart",
           onOutboundMessageId: (id) => {
             this.segmentMessageId = id;
             this.transport.rememberOutboundMessageId?.(id);
@@ -275,11 +285,14 @@ export class ReplyCard implements ReplyCardSink {
       // 清单由 tick 驱动刷新：Pi 在单个工具运行期间不发任何事件，
       // 只有让 CardKitStream 每次 tick 主动取数，timeout 档的「已执行 Ns」才会长。
       // title 是折叠面板收起后唯一能看到的一行，必须跟 body 一起取。
+      // steps 档：清单已经由每步折叠面板逐条画上去，markdown 元件留空省体积；
+      // 面板通道被体积上限打回时 stepsAsPanels 置 false，这里自动退回清单文本。
       this.cardkit.setProgressSource(() => ({
         title: this.tracker.renderTitle(),
-        body: this.tracker.render() ?? "",
+        body: this.stepsAsPanels ? "" : (this.tracker.render() ?? ""),
       }));
       // 子 agent 横幅同理：靠 tick 刷「已跑 Ns」，事件本身不会再来
+      this.cardkit.setStepPanelsSource(() => this.tracker.stepDetails());
       this.cardkit.setSubagentsSource(() => this.subagents.render());
       debugLog("feishu.reply_card.cardkit_ready", {
         key: this.key,

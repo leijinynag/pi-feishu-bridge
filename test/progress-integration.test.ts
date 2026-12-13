@@ -54,7 +54,10 @@ function fallbackCardBodies(calls: FetchCall[]): string[] {
 }
 
 function elementIds(card: any): string[] {
-  return (card?.body?.elements ?? []).map((e: any) => e.element_id).filter(Boolean);
+  return (card?.body?.elements ?? [])
+    .filter((e: any) => e.tag !== "button")
+    .map((e: any) => e.element_id)
+    .filter(Boolean);
 }
 
 test("progressEnabled 时建卡即预留清单元件，且排在正文之前", async () => {

@@ -4,11 +4,15 @@
  * 我们侧只需定期 PUT 完整 markdown 内容。
  * running 卡必须带「停止」按钮（与 card-builder 契约一致）。
  */
-import { buildCardKitCardJson, type ReplyCardStatus } from "./card-builder.ts";
+import {
+  buildCardKitCardJson,
+  STOP_BUTTON_ELEMENT_ID,
+  type ReplyCardStatus,
+} from "./card-builder.ts";
 import type { ProgressStepDetail } from "./progress-note.ts";
 import { stripLocalImageMarkdown } from "./image-send.ts";
 import { stripLocalFileMarkdown } from "./file-send.ts";
-import { ElementTextChannel, ProgressChannel } from "./progress-channel.ts";
+import { ElementTextChannel, ProgressChannel, StepPanelsChannel } from "./progress-channel.ts";
 import { byteLength } from "./progress-note.ts";
 import { sendOversizeProgressCard } from "./oversize-progress-card.ts";
 import { debugLog } from "./debug.ts";
@@ -57,6 +61,14 @@ export type CardKitStreamOptions = {
    * 建卡不留位，后面就 PUT 不上去（CardKit 只按 element_id 更新）。
    */
   subagentsEnabled?: boolean;
+  /**
+   * steps 档的清单改成「每步一个折叠面板」：运行中用
+   * `POST /cards/:id/elements` 逐步追加，收起的标题就是一行摘要，
+   * 展开能看完整命令与出参。markdown 清单此时留空（避免重复内容挤占 30KB）。
+   */
+  stepPanels?: boolean;
+  /** 步骤面板通道彻底不可用时回调（调用方把清单退回 markdown） */
+  onStepPanelsDisabled?: (reason: string) => void;
   /** 记录本 bot 发出的消息 id（供 groupAlsoOnReply） */
   onOutboundMessageId?: (messageId: string) => void;
 };
@@ -69,6 +81,8 @@ export class CardKitStream {
   private readonly progress: ProgressChannel;
   /** 子 agent 横幅通道（单行文本） */
   private readonly subagents: ElementTextChannel;
+  /** 每步一个折叠面板的通道（仅 steps 档 + stepPanels 开启时） */
+  private readonly stepPanelsChannel: StepPanelsChannel | null;
   private readonly subagentsEnabled: boolean;
   private token: string | null = null;
   private tokenExpiry = 0;
@@ -135,6 +149,19 @@ export class CardKitStream {
       getToken: () => this.getToken(),
       nextSequence: () => ++this.sequence,
     });
+    // 面板插在停止按钮之前：正文在上、过程在下，流式时正文不会被面板顶得乱跳
+    this.stepPanelsChannel = options?.stepPanels
+      ? new StepPanelsChannel({
+          enabled: true,
+          collapsed: false,
+          baseUrl: () => this.baseUrl(),
+          cardId: () => this.cardId ?? undefined,
+          getToken: () => this.getToken(),
+          nextSequence: () => ++this.sequence,
+          insertBefore: () => (this.closed ? undefined : STOP_BUTTON_ELEMENT_ID),
+          onDisabled: (reason) => options?.onStepPanelsDisabled?.(reason),
+        })
+      : null;
     this.onOutboundMessageId = options?.onOutboundMessageId;
   }
 
@@ -275,6 +302,11 @@ export class CardKitStream {
     this.progress.setSource(source);
   }
 
+  /** 设置步骤面板取数函数（每步一个折叠面板） */
+  setStepPanelsSource(source: (() => ProgressStepDetail[]) | undefined): void {
+    this.stepPanelsChannel?.setSource(source);
+  }
+
   /** 设置子 agent 横幅取数函数（没人跑时返回空串） */
   setSubagentsSource(source: (() => string) | undefined): void {
     this.subagents.setSource(source);
@@ -284,6 +316,8 @@ export class CardKitStream {
     if (!this.cardId || this.closed) return;
     await this.putContent(this.fullText);
     if (this.subagentsEnabled) await this.subagents.tick();
+    // 面板先走：它自己会按 steps 数组建/改元件，成功后面板上就有内容了
+    if (this.stepPanelsChannel?.enabled) await this.stepPanelsChannel.tick();
     if (this.progressEnabled) await this.progress.tick();
   }
 

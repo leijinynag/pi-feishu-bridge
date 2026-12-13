@@ -259,3 +259,42 @@ test("收尾卡要把执行过程带上（close 的 steps 不能丢）", async (
     globalThis.fetch = originalFetch;
   }
 });
+
+test("步骤超上限时：耗时长 + 体积大的入选，展示仍按时间序，落选的只留一行汇总", async () => {
+  const { buildStepPanels } = await import("../src/feishu/card-builder.ts");
+  const mk = (name: string, ms: number, output: string) => ({
+    toolName: name,
+    ok: true,
+    aborted: false,
+    awaiting: false,
+    running: false,
+    ms,
+    summary: name,
+    args: name,
+    output,
+  });
+  // 8 步，最长的是第 6 步（9s），第 4 步体积最大（同名耗时）
+  const steps = [
+    mk("s1", 100, "a"),
+    mk("s2", 200, "b"),
+    mk("s3", 300, "c"),
+    mk("s4", 5000, "x".repeat(700)),
+    mk("s5", 500, "e"),
+    mk("s6", 9000, "f"),
+    mk("s7", 400, "g"),
+    mk("s8", 50, "h"),
+  ];
+  const panels: any[] = buildStepPanels(steps, 1000);
+  const titles = panels
+    .filter((p) => p.tag === "collapsible_panel")
+    .map((p) => p.header.title.content.match(/\*\*(s\d)\*\*/)![1]);
+  assert.equal(titles.length, 6, "最多 6 个面板");
+  assert.ok(titles.includes("s6"), "耗时最长的必须在");
+  assert.ok(titles.includes("s4"), "耗时第二长、体积最大的必须在");
+  // 时间序保持
+  const idx = titles.map((t) => Number(t.slice(1)));
+  assert.deepEqual(idx, [...idx].sort((a, b) => a - b));
+  const tail = panels.at(-1);
+  assert.match(tail.content, /另有 2 步未显示/);
+  assert.match(tail.content, /合计 150ms/);
+});

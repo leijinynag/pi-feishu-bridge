@@ -18,7 +18,7 @@ const MAX_NOTE_CHARS = 96;
 const WAITING_TEXT = "正在回复…";
 const PAUSED_TEXT = "（已暂停，等你在选择题卡片上作答）";
 
-import { formatDuration, type ProgressStepDetail } from "./progress-note.ts";
+import { byteLength, formatDuration, type ProgressStepDetail } from "./progress-note.ts";
 
 /** 收尾卡「执行详情」最多展开几个面板：卡片 JSON 有 30KB 上限，别把自己撑爆 */
 const MAX_STEP_PANELS = 6;
@@ -74,20 +74,42 @@ function clip(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars)}\n… 已截断（原 ${text.length} 字）`;
 }
 
-/** 把一步清单导出成折叠面板组：超过上限时留耗时最长的，其余只报数量 */
+/** 一步在面板里的实际体积（入参 + 出参都按面板上限截断后算，才是真实占位） */
+function panelBytes(step: ProgressStepDetail): number {
+  return (
+    byteLength(clip(step.args.trim(), PANEL_ARGS_CHARS)) +
+    byteLength(clip((step.output ?? "").trim(), PANEL_OUTPUT_CHARS))
+  );
+}
+
+/**
+ * 把一步清单导出成折叠面板组。
+ *
+ * 取舍口径（卡片 30KB 撑不住全部步骤时）：
+ * 1) 展示顺序永远是**时间顺序**，不打乱阅读
+ * 2) 谁进来：**耗时长**优先（等待久的多半是重点、排查时最想回看的），耗时相同再比**体积大**
+ * 3) 落选的只留一行汇总（数量 + 合计耗时），不静默丢
+ */
 export function buildStepPanels(steps: ProgressStepDetail[], now: number = Date.now()): object[] {
   if (steps.length === 0) return [];
   const kept = steps.length <= MAX_STEP_PANELS
     ? steps
     : [...steps]
-        .map((step, index) => ({ step, index }))
-        .sort((a, b) => b.step.ms - a.step.ms)
+        .map((step, index) => ({ step, index, bytes: panelBytes(step) }))
+        .sort((a, b) => b.step.ms - a.step.ms || b.bytes - a.bytes)
         .slice(0, MAX_STEP_PANELS)
+        // 选完再按原始下标还原时间序
         .sort((a, b) => a.index - b.index)
         .map((item) => item.step);
   const panels = kept.map((step) => buildStepPanel(step, now));
-  const omitted = steps.length - kept.length;
-  if (omitted > 0) panels.unshift({ tag: "markdown", content: `… 另有 ${omitted} 步未展开（卡片体积上限）` });
+  const dropped = steps.filter((step) => !kept.includes(step));
+  if (dropped.length > 0) {
+    const droppedMs = dropped.reduce((sum, step) => sum + step.ms, 0);
+    panels.push({
+      tag: "markdown",
+      content: `<font color='grey'>… 另有 ${dropped.length} 步未显示（合计 ${formatDuration(droppedMs)}，卡片体积上限）</font>`,
+    });
+  }
   return panels;
 }
 

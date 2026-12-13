@@ -269,6 +269,8 @@ export class StepPanelsChannel {
   private readonly settled = new Set<number>();
   private disabled = false;
   private inFlight = false;
+  /** 连续失败次数：连错两次就不再死刷，退回 markdown 清单 */
+  private failures = 0;
 
   constructor(deps: StepPanelsDeps) {
     this.deps = deps;
@@ -365,7 +367,11 @@ export class StepPanelsChannel {
           code = 0;
         }
       }
-      if (code === 0) return true;
+      if (code === 0) {
+        debugLog("feishu.cardkit.step_panel_ok", { elementId, method });
+        this.failures = 0;
+        return true;
+      }
       debugLog("feishu.cardkit.step_panel_error", {
         elementId,
         method,
@@ -374,7 +380,13 @@ export class StepPanelsChannel {
         body: text.slice(0, 200),
       });
       // 200860 卡片体积超限 / 300305 元件数超 200：继续加只会一直失败，退回 markdown
-      if (code === 200860 || code === 300305) this.disable("over_limit");
+      if (code === 200860 || code === 300305) {
+        this.disable("over_limit");
+        return false;
+      }
+      // 连错两次（目标元件不存在、sequence 落后、限频…）：过程不能凭空消失，退回 markdown 清单
+      this.failures += 1;
+      if (this.failures >= 2) this.disable(`panel_error:${code}`);
       return false;
     } catch (e) {
       debugLog("feishu.cardkit.step_panel_throw", {

@@ -239,6 +239,9 @@ export class CardKitStream {
       if (outboundId) this.onOutboundMessageId?.(outboundId);
       debugLog("feishu.cardkit.started", {
         cardId: this.cardId,
+        // 排查用：确认这份 ReplyCard 走的是「每步折叠面板」还是 markdown 清单
+        stepPanels: this.stepPanelsChannel !== null,
+        progressCollapsed: this.progressCollapsed,
         messageId: outboundId,
         mode: isCreate ? "create" : "reply",
         printFrequencyMs: this.printFrequencyMs,

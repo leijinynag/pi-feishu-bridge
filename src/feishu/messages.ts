@@ -8,6 +8,7 @@ import type { FeishuAttachment, FeishuMessage, ParsedMessageInput } from "./type
 export type BotCommand =
   | { name: "new" }
   | { name: "resume" }
+  | { name: "rename"; title?: string }
   | { name: "model" }
   | { name: "thinking" }
   | { name: "stop" }
@@ -204,6 +205,10 @@ export function parseBotCommand(text: string): BotCommand | undefined {
   const normalized = trimmed.replace(/\s+/g, " ");
   if (normalized === "/new") return { name: "new" };
   if (normalized === "/resume") return { name: "resume" };
+  const renameMatch = trimmed.match(/^\/rename(?:\s+([\s\S]+))?$/);
+  if (renameMatch) {
+    return { name: "rename", title: renameMatch[1]?.trim() || undefined };
+  }
   if (normalized === "/model") return { name: "model" };
   if (normalized === "/thinking") return { name: "thinking" };
   if (normalized === "/stop") return { name: "stop" };
@@ -272,6 +277,7 @@ export function getCommandList(): string {
     "【桥接命令】由桥接直接处理",
     "/new — 新建会话",
     "/resume — 恢复历史会话（卡片选择）",
+    "/rename <名称> — 给当前会话起一个简短名字",
     "/model — 切换模型",
     "/thinking — 调整当前会话的思考强度",
     "/workspace [path] — 切换工作区",

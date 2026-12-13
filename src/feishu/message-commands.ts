@@ -108,6 +108,17 @@ export async function handleFeishuCommand(
     return true;
   }
 
+  if (command.name === "rename") {
+    if (!conversations.renameConversation) {
+      await transport.replyText(msg.messageId, "当前运行时不支持重命名会话。");
+      return true;
+    }
+    await conversations.renameConversation(key, command.title, async (reply) => {
+      await transport.replyText(msg.messageId, reply);
+    });
+    return true;
+  }
+
   if (command.name === "stop") {
     await conversations.stopConversation(key, async (reply) => {
       await transport.replyText(msg.messageId, reply);

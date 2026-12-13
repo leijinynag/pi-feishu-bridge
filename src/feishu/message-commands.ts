@@ -192,6 +192,22 @@ export async function handleFeishuCommand(
   }
 
   if (command.name === "mcp") {
+    // 私聊门（fail-closed）：报告含配置路径与端点细节，群聊里发会暴露给全群（与 /setup 同口径）
+    if (msg.chatType !== "p2p") {
+      await transport.replyText(msg.messageId, "/mcp 仅支持在与机器人的私聊中使用（报告含配置与端点细节）。");
+      return true;
+    }
+    // 身份门（fail-closed）：拿不到发送者身份一律拒绝，与 /compact、/search 同口径
+    const sender = String(msg.senderOpenId ?? "").trim();
+    if (!sender) {
+      await transport.replyText(msg.messageId, "无法确认发送者身份，已拒绝执行（fail-closed）。");
+      return true;
+    }
+    // owner 门（fail-closed）：只查本人会话的工作区配置，接线异常导致 key 与身份不一致时宁可拒绝
+    if (key !== `p2p:${sender}`) {
+      await transport.replyText(msg.messageId, "无法确认该会话属于你本人，已拒绝执行（fail-closed）。");
+      return true;
+    }
     // 只读：读 settings/mcp.json + 对已启用 HTTP 端点做 GET 探测，无任何写操作。
     // 工作区目录取 conversations.getStatus(key).cwd（与 /status 同源）。
     const workspaceCwd = conversations.getStatus(key).cwd;

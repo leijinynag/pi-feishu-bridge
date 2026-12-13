@@ -403,7 +403,8 @@ export class CardKitStream {
         await this.stopStreaming();
       }
       // putFinalCard 失败意味着卡片会永远停在「回复中」，补一条只带清单的消息
-      if (!(await this.putFinalCard(finalStatus, note))) {
+      // steps 必须一路传到底：终态卡上「执行过程」就靠它渲染，漏传等于过程凭空消失
+      if (!(await this.putFinalCard(finalStatus, note, steps))) {
         await this.sendOversizeFallback(finalStatus);
       }
     } catch (e) {

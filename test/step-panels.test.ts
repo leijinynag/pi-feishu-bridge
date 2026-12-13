@@ -212,3 +212,48 @@ test("CardKitStream 打开 stepPanels 后，tick 就会把步骤面板插到卡�
     globalThis.fetch = originalFetch;
   }
 });
+
+test("收尾卡要把执行过程带上（close 的 steps 不能丢）", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: FetchCall[] = [];
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    if (url.endsWith("/tenant_access_token/internal")) {
+      return new Response(JSON.stringify({ code: 0, tenant_access_token: "t", expire: 7200 }));
+    }
+    if (url.endsWith("/cardkit/v1/cards")) {
+      return new Response(JSON.stringify({ code: 0, data: { card_id: "card-1" } }));
+    }
+    if (url.endsWith("/messages/incoming-1/reply")) {
+      return new Response(JSON.stringify({ code: 0, data: { message_id: "out-1" } }));
+    }
+    if (url.includes("/cardkit/v1/cards/card-1")) {
+      return new Response(JSON.stringify({ code: 0 }));
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }) as typeof fetch;
+  try {
+    const stream = new CardKitStream("a", "s", "feishu", "incoming-1", async () => {}, {
+      conversationKey: "p2p:u",
+      runId: "r1",
+      progressEnabled: true,
+      progressCollapsed: false,
+      stepPanels: true,
+    });
+    await stream.startImmediately();
+    const steps = [step({ running: false, ok: true, ms: 42, output: "hi" })];
+    await stream.close("最终回复", "done", "耗时 1s", steps);
+
+    const put = calls.filter((c) => c.url.endsWith("/cards/card-1") && c.init?.method === "PUT").at(-1);
+    assert.ok(put, "收尾要全量更新卡片");
+    const wrapper = JSON.parse(String(put.init?.body));
+    const parsed = JSON.parse(wrapper.card.data);
+    const panels = parsed.body.elements.filter((e: any) => e.tag === "collapsible_panel");
+    assert.equal(panels.length, 1, "终态卡上必须保留每步折叠面板");
+    assert.match(panels[0].header.title.content, /bash/);
+    assert.match(JSON.stringify(panels[0].elements), /hi/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

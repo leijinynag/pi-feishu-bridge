@@ -151,9 +151,12 @@ test("收尾卡把每步渲染成折叠面板，含完整入参与出参", async
     ],
   });
   const panels = card.body.elements.filter((el: any) => el.tag === "collapsible_panel");
-  // 这张卡没开清单，只有执行详情这一组面板
+  // 这张卡没开清单：只剩一个外层「执行过程」面板，每步面板收在里面
   assert.equal(panels.length, 1);
-  const step = panels.find((el: any) => String(el.header?.title?.content ?? "").includes("bash"));
+  assert.match(panels[0].header.title.content, /执行过程（共 1 步）/);
+  const step = panels[0].elements.find((el: any) =>
+    String(el.header?.title?.content ?? "").includes("bash"),
+  );
   assert.ok(step, "没找到 bash 的执行详情面板");
   assert.match(step.header.title.content, /✅ \*\*bash\*\*/);
   assert.match(step.header.title.content, /47ms/);

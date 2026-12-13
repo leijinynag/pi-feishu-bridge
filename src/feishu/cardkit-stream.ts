@@ -158,7 +158,8 @@ export class CardKitStream {
           cardId: () => this.cardId ?? undefined,
           getToken: () => this.getToken(),
           nextSequence: () => ++this.sequence,
-          insertBefore: () => (this.closed ? undefined : STOP_BUTTON_ELEMENT_ID),
+          // 插在正文之前：执行过程在上一行行长，正文在下，和终态卡位置一致
+          insertBefore: () => (this.closed ? undefined : "content"),
           onDisabled: (reason) => options?.onStepPanelsDisabled?.(reason),
         })
       : null;

@@ -206,7 +206,7 @@ test("CardKitStream 打开 stepPanels 后，tick 就会把步骤面板插到卡�
     assert.ok(insert, "tick 应该新增一个步骤面板");
     const body = JSON.parse(String(insert.init?.body));
     assert.equal(body.type, "insert_before");
-    assert.equal(body.target_element_id, "stop", "插在停止按钮之前：正文在上、过程在下");
+    assert.equal(body.target_element_id, "content", "插在正文之前：执行过程在上、正文在下");
     await stream.close();
   } finally {
     globalThis.fetch = originalFetch;
@@ -250,8 +250,10 @@ test("收尾卡要把执行过程带上（close 的 steps 不能丢）", async (
     const wrapper = JSON.parse(String(put.init?.body));
     const parsed = JSON.parse(wrapper.card.data);
     const panels = parsed.body.elements.filter((e: any) => e.tag === "collapsible_panel");
-    assert.equal(panels.length, 1, "终态卡上必须保留每步折叠面板");
-    assert.match(panels[0].header.title.content, /bash/);
+    assert.equal(panels.length, 1, "终态卡上必须有「执行过程」外层面板");
+    assert.match(panels[0].header.title.content, /执行过程（共 1 步）/);
+    assert.equal(panels[0].expanded, false, "外层默认收起");
+    assert.match(panels[0].elements[0].header.title.content, /bash/);
     assert.match(JSON.stringify(panels[0].elements), /hi/);
   } finally {
     globalThis.fetch = originalFetch;

@@ -200,15 +200,32 @@ export function buildCardKitCardJson(input: {
   } else if (input.status === "done") {
     if (subagentElement) elements.push(subagentElement);
     // 有执行详情面板时不再叠一份清单：内容重复，还挤占 30KB 体积
-    const hasSteps = (input.steps?.length ?? 0) > 0;
-    if (progressElement && !hasSteps) elements.push(progressElement);
+    const stepPanels = buildStepPanels(input.steps ?? []);
+    if (stepPanels.length > 0) {
+      // 外层「执行过程」默认收起：50 步铺开就是一面墙；点开后再逐步看入参 / 出参
+      elements.push({
+        tag: "collapsible_panel",
+        expanded: false,
+        header: {
+          title: { tag: "markdown", content: `**执行过程（共 ${input.steps!.length} 步）**` },
+          vertical_align: "center",
+          icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
+          icon_position: "right",
+          icon_expanded_angle: -180,
+        },
+        border: { color: "grey", corner_radius: "5px" },
+        vertical_spacing: "6px",
+        padding: "6px 8px 6px 8px",
+        elements: stepPanels,
+      });
+    } else if (progressElement) {
+      elements.push(progressElement);
+    }
     elements.push({
       tag: "markdown",
       content: body || " ",
       element_id: "content",
     });
-    // 执行详情：每步入参 / 出参都能点开看全，默认收起
-    elements.push(...buildStepPanels(input.steps ?? []));
     // 收尾底部指标（耗时 · 上下文 · 模型）：小字灰色，不抢正文
     if (note) elements.push({ tag: "markdown", content: `<font color='grey'>${note}</font>` });
   } else {

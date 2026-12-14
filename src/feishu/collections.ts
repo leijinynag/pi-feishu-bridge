@@ -39,6 +39,18 @@ export type CollectionRecord = {
   closed_by_name?: string;
   /** 关闭原因，例如「v1.3.7 发版完成」 */
   closed_reason?: string;
+  /** 重开时间（ISO）：自动关集之后又要收人时的留痕；重开会清掉上面四个 closed_* 字段 */
+  reopened_at?: string;
+  /** 重开人 open_id */
+  reopened_by?: string;
+  /** 重开人姓名 */
+  reopened_by_name?: string;
+};
+
+/** 重开任务集时附带的追溯信息 */
+export type CollectionReopenInfo = {
+  reopenedBy?: string;
+  reopenedByName?: string;
 };
 
 /** 关闭任务集时附带的追溯信息 */
@@ -80,6 +92,10 @@ export function readCollections(poolRoot: string): CollectionRecord[] {
       if (typeof item.closed_by === "string") record.closed_by = item.closed_by;
       if (typeof item.closed_by_name === "string") record.closed_by_name = item.closed_by_name;
       if (typeof item.closed_reason === "string") record.closed_reason = item.closed_reason;
+      // 重开痕迹同样要映射，否则重开后再读写一次，reopened_* 就没了（2026-12-14）
+      if (typeof item.reopened_at === "string") record.reopened_at = item.reopened_at;
+      if (typeof item.reopened_by === "string") record.reopened_by = item.reopened_by;
+      if (typeof item.reopened_by_name === "string") record.reopened_by_name = item.reopened_by_name;
       items.push(record);
     }
     return items;
@@ -247,5 +263,40 @@ export function closeCollection(
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
   debugLog("feishu.collection.closed", { name: trimmed, reason: info.closedReason ?? "" });
+  return { ok: true };
+}
+
+/**
+ * 重开任务集（2026-12-14）：关集是自动的（集内需求全部发生产就关，见
+ * `scripts/deploy/collection_auto_close.py`），所以必须给一个反向入口，否则同一个集想再收
+ * 任务只能去手改 JSON。
+ *
+ * 只把状态改回活跃并清掉关闭信息，不动集名、创建时间与成员归属；幂等：本来就活跃直接返回
+ * already，不刷新 reopened_at。
+ */
+export function reopenCollection(
+  poolRoot: string,
+  name: string,
+  now: Date,
+  info: CollectionReopenInfo = {},
+): { ok: boolean; already?: boolean; error?: string } {
+  const trimmed = name.trim();
+  if (!trimmed) return { ok: false, error: "任务集名字不能为空" };
+  const all = readCollections(poolRoot);
+  const index = all.findIndex((c) => c.name === trimmed);
+  if (index < 0) return { ok: false, error: `没有登记过任务集 ${trimmed}` };
+  if (all[index].state !== "已关闭") return { ok: true, already: true };
+  // 解构丢掉关闭信息：留着 closed_at 会让人以为它还关着（判据只看 state，但台账要自洽）
+  const { closed_at: _at, closed_by: _by, closed_by_name: _byName, closed_reason: _reason, ...rest } = all[index];
+  const record: CollectionRecord = { ...rest, state: "活跃", reopened_at: now.toISOString() };
+  if (info.reopenedBy) record.reopened_by = info.reopenedBy;
+  if (info.reopenedByName) record.reopened_by_name = info.reopenedByName;
+  all[index] = record;
+  try {
+    writeCollectionsSafe(poolRoot, all);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  debugLog("feishu.collection.reopened", { name: trimmed });
   return { ok: true };
 }

@@ -23,6 +23,7 @@ import {
   isCollectionClosed,
   readCollections,
   removeCollectionRecord,
+  reopenCollection,
   writeCollectionsSafe,
 } from "./collections.ts";
 import {
@@ -112,6 +113,8 @@ export type PoolCommand =
    * 与 rename 的差别只有一条：目标已存在时 rename 拒绝、merge 允许。
    */
   | { kind: "collection-merge"; from: string; to: string }
+  /** `/collection-reopen <集名>`：把自动关闭的任务集改回活跃，否则它收不进新任务 */
+  | { kind: "collection-reopen"; name: string }
   /** `/pool-add [池] [任务集]`：把会话里存下的需求草稿落库成规划中任务 */
   | { kind: "add"; pool: PoolName; collection: string }
   /** `/pool-add` 不带参数：先看草稿再选池选集（卡片） */
@@ -285,6 +288,13 @@ export function parsePoolCommand(text: string): PoolCommand | undefined {
     }
     case "collection-list":
       return rest ? undefined : { kind: "collection-list" };
+    case "collection-reopen": {
+      // `/collection-reopen <任务集名字>`：集名允许带空格，整段都是集名；
+      // 不带参数时返回 undefined（上层提示用法），不从命令里猜要重开哪一个
+      const tokens = rest.split(" ").filter(Boolean);
+      if (tokens.length === 0) return undefined;
+      return { kind: "collection-reopen", name: tokens.join(" ") };
+    }
     case "task-move": {
       // `/task-move <任务ID> <任务集名字>`（集名字允许带空格，取后两段之前的部分作 ID）
       const tokens = rest.split(" ").filter(Boolean);
@@ -1414,6 +1424,16 @@ export function runPoolCommand(
       const renamed = renameCollection(pool.root, command.from, command.to, new Date());
       if (!renamed.ok) return renamed.error ?? "任务集改名失败";
       return `已把任务集「${command.from}」改名为「${command.to}」，其下 ${renamed.moved} 个任务一并换名。`;
+    }
+    case "collection-reopen": {
+      // 自动关集（集内需求全部发生产就会关）的反向入口：人工发版后想再往同一个集收任务时用
+      const reopened = reopenCollection(pool.root, command.name, new Date(), {
+        reopenedBy: requesterOpenId,
+        reopenedByName: requester,
+      });
+      if (!reopened.ok) return reopened.error ?? "重开任务集失败";
+      if (reopened.already) return `任务集「${command.name}」本来就是活跃的，不用重开。`;
+      return `已重开任务集「${command.name}」，现在可以往里放任务了。`;
     }
     case "collection-delete": {
       const deleted = deleteCollection(pool.root, command.collection, command.force, new Date());

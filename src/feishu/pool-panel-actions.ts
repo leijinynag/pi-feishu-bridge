@@ -51,6 +51,9 @@ import { pageOfForm, type PanelMember } from "./pool-panel-types.ts";
 // 清单组装抽到 pool-panel-list.ts（本文件已接近 500 行硬上限）：
 // 首屏、「返回任务池」、看全部/看临时池/看版本池与翻页共用同一次读盘
 import { buildTaskListView, poolPanelStatsOf, readPoolPanelStats } from "./pool-panel-list.ts";
+// 任务集页与重开动作在同层文件里（本文件已接近 500 行上限）：这里 import 后原样再导出，
+// 因为外部 4 个文件都从 pool-panel-actions.ts 取它们（历史路径，不动调用方）
+import { handleCollectionReopen, renderCollectionsPage } from "./pool-panel-collections.ts";
 import { openVersionNames, readVersions } from "./versions.ts";
 import { resolveUserName } from "./user-name.ts";
 import type { FeishuCardAction } from "./types.ts";
@@ -142,34 +145,11 @@ export function renderTaskListPanel(
 }
 
 /**
- * 任务集页的清单视图：集名清单 + 每行两个按钮（看集内任务 / 删除）。
- * 删集成功后要回到同一页并带结果提示，所以抽成函数，避免两处各拼一遍。
+ * 任务集页清单视图（含「重开」按钮）与重开动作已抽到 pool-panel-collections.ts：
+ * 本文件已接近 500 行硬上限，而任务集页只关心台账与集内任务统计。
+ * 这里保留再导出，对外调用方（card-actions / message-commands / pool-panel-callbacks）不用改。
  */
-export function renderCollectionsPage(
-  root: string,
-  cwd: string,
-  notice?: PoolPanelNotice,
-): Record<string, unknown> {
-  // 任务集统计要含已推进任务：否则「加入任务池后已推进」的需求在集里也算成 0 条
-  const tasks = allStageTasks(root);
-  const names = readCollections(root).map((item) => item.name);
-  const items: PoolPanelViewItem[] = [{ kind: "text", content: formatCollectionList(root, tasks) }];
-  for (const name of names) {
-    items.push({
-      kind: "buttons",
-      buttons: [
-        { label: `看「${name}」`, action: { op: "collection-detail", name } },
-        { label: "删除", action: { op: "collection-delete-pick", name } },
-      ],
-    });
-  }
-  return renderPoolPanel(root, {
-    page: "collections",
-    view: { title: `任务集（${names.length} 个）`, content: "", items },
-    notice,
-    cwd,
-  });
-}
+export { renderCollectionsPage, handleCollectionReopen };
 
 /** 面板按钮的统一入口：返回值即替换原卡片的卡片；undefined 表示这次不刷新 */
 export async function handlePoolPanelAction(input: {
@@ -341,6 +321,16 @@ export async function handlePoolPanelAction(input: {
           }
         : { level: "error", content: `删除任务集失败：${deleted.error ?? "未知原因"}` },
     );
+  }
+
+  if (panelAction.op === "collection-reopen") {
+    // 自动关集（集内需求全部发生产）的反向入口：人工发版后想再往同一个集收任务时用
+    return handleCollectionReopen({
+      root,
+      cwd: input.cwd,
+      name: panelAction.name,
+      operatorOpenId: input.action.operatorOpenId,
+    });
   }
 
   // ---------- 单任务 CRUD（2026-12-03 补齐）：详情 / 集内明细 / 改名 / 移出集 / 删除 / 回收站 ----------

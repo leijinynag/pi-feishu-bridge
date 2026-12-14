@@ -22,7 +22,7 @@ import { buildPoolPanelCard } from "../src/feishu/pool-cards.ts";
 import { buildArgFormElements } from "../src/feishu/arg-forms.ts";
 import { sendCollectionIntakeCard } from "../src/feishu/pool-intent-actions.ts";
 import { writePoolDraft } from "../src/feishu/pool-draft.ts";
-import { writeCollectionsSafe } from "../src/feishu/collections.ts";
+import { readCollections, reopenCollection, writeCollectionsSafe } from "../src/feishu/collections.ts";
 import { createPlannedTask, moveTaskToCollection, runPoolCommand } from "../src/feishu/requirement-pool.ts";
 
 const roots: string[] = [];
@@ -240,4 +240,95 @@ test("TC-POOL-205 面板新建任务集撞上同名已关闭集：提示已关�
     }),
   );
   assert.ok(created.includes("已建任务集"), created.slice(0, 400));
+});
+
+test("TC-POOL-206 重开已关闭任务集：状态回活跃、关闭信息清空、留重开痕迹", () => {
+  const cwd = makeWorkspace();
+  const root = poolRoot(cwd);
+  seedCollections(root);
+
+  const result = reopenCollection(root, "v1.3.6", NOW, { reopenedBy: "ou_huang", reopenedByName: "黄智样" });
+  assert.equal(result.ok, true);
+  assert.equal(result.already ?? false, false);
+
+  const record = readCollections(root).find((item) => item.name === "v1.3.6");
+  assert.ok(record, "重开不删台账行");
+  assert.equal(record.state, "活跃", "重开后必须回到活跃态，否则还是收不进任务");
+  assert.equal(record.closed_at, undefined, "重开要清掉关闭时间，台账不能自相矛盾");
+  assert.equal(record.closed_by_name, undefined);
+  assert.equal(record.closed_reason, undefined);
+  assert.equal(record.reopened_at, NOW_ISO);
+  assert.equal(record.reopened_by, "ou_huang");
+  assert.equal(record.reopened_by_name, "黄智样");
+
+  // 活跃集照旧：另一个集没被顺手改掉
+  const active = readCollections(root).find((item) => item.name === "活跃集");
+  assert.ok(active);
+  assert.equal(active.reopened_at, undefined);
+});
+
+test("TC-POOL-207 重开活跃集是幂等空操作：already=true 且一个字节都不改台账", () => {
+  const cwd = makeWorkspace();
+  const root = poolRoot(cwd);
+  seedCollections(root);
+  const before = readFileSync(join(root, "任务集.json"), "utf8");
+
+  const result = reopenCollection(root, "活跃集", new Date("2026-12-15T00:00:00.000Z"));
+  assert.equal(result.ok, true);
+  assert.equal(result.already, true, "本来就活跃要如实说「不用重开」，不能假装重开成功");
+  assert.equal(readFileSync(join(root, "任务集.json"), "utf8"), before, "空操作不许刷 reopened_at");
+});
+
+test("TC-POOL-208 重开没登记过的任务集：报错且不新建台账条目", () => {
+  const cwd = makeWorkspace();
+  const root = poolRoot(cwd);
+  seedCollections(root);
+
+  const result = reopenCollection(root, "根本不存在的集", NOW);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /没有登记过/);
+  assert.equal(readCollections(root).length, 2, "重开不能顺手建集");
+
+  // 空名字同样拦住
+  assert.equal(reopenCollection(root, "   ", NOW).ok, false);
+});
+
+test("TC-POOL-209 面板任务集页只给已关闭集「重开」按钮，重开后集回到收任务下拉", async () => {
+  const cwd = makeWorkspace();
+  const root = poolRoot(cwd);
+  seedCollections(root);
+  const action = { messageId: "om_x", chatId: "oc_x", operatorOpenId: "ou_huang", value: {} } as any;
+
+  // 关闭态：任务集页有「重开」按钮，但收任务下拉里没有它
+  const closedJson = JSON.stringify(
+    await handlePoolPanelAction({ action, panelAction: { op: "collections" } as any, cwd }),
+  );
+  assert.ok(closedJson.includes('"重开"'), closedJson.slice(0, 600));
+  assert.deepEqual(
+    poolPanelStatsOf(root, []).collections?.map((item) => item.name),
+    ["活跃集"],
+  );
+
+  // 点「重开」：卡片回到任务集页并给成功提示
+  const reopenedJson = JSON.stringify(
+    await handlePoolPanelAction({ action, panelAction: { op: "collection-reopen", name: "v1.3.6" } as any, cwd }),
+  );
+  assert.ok(reopenedJson.includes("已重开任务集"), reopenedJson.slice(0, 600));
+  assert.equal(reopenedJson.includes('"重开"'), false, "重开后不该再给「重开」按钮");
+
+  // 重开后重新出现在收任务下拉与 activeCollections 里
+  assert.deepEqual(
+    poolPanelStatsOf(root, []).collections?.map((item) => item.name).sort(),
+    ["v1.3.6", "活跃集"].sort(),
+  );
+  assert.ok(
+    readArgFormData(root).activeCollections?.some((item) => item.name === "v1.3.6"),
+    "重开后归集表单要能选到它",
+  );
+
+  // 同一个「重开」再点一次：如实说不用重开
+  const againJson = JSON.stringify(
+    await handlePoolPanelAction({ action, panelAction: { op: "collection-reopen", name: "v1.3.6" } as any, cwd }),
+  );
+  assert.ok(againJson.includes("本来就是活跃的"), againJson.slice(0, 600));
 });

@@ -106,6 +106,8 @@ export type PoolPanelAction =
   | { op: "collection-delete-pick"; name: string }
   /** 确认删集：任务退回未归集，不删任务 */
   | { op: "collection-delete-confirm"; name: string; force: boolean }
+  /** 重开已关闭的集（自动关集的反向入口）：只把状态改回活跃，不动成员 */
+  | { op: "collection-reopen"; name: string }
   /** 改名表单：进表单由用户选任务，不在 op 里带 id（省一次下拉预填的复杂度） */
   | { op: "task-rename-form" }
   /** 移出任务集表单：collection 置空，任务集本身不动；presetTaskId 用来预选当前任务 */

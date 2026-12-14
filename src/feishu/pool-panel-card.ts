@@ -206,6 +206,11 @@ export function parsePoolPanelActionValue(
     // force 只认真布尔：字符串 "true" 不当成强删，避免误删保护被绕过
     return { op: "collection-delete-confirm", name, force: raw.force === true };
   }
+  if (op === "collection-reopen") {
+    // 重开只认集名：没有额外参数，所以名字为空就不认（换出一张空卡会让人以为点坏了）
+    const name = strOf(raw.name);
+    return name ? { op: "collection-reopen", name } : undefined;
+  }
   if (op === "task-rename-form") return { op: "task-rename-form" };
   if (op === "task-leave-form") {
     const presetOf = (input: unknown): string => (typeof input === "string" ? input.trim() : "");

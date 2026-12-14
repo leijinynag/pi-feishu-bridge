@@ -44,8 +44,8 @@ function buttonsOf(card: any): any[] {
   return out;
 }
 
-test("TC-POOL-94 面板新建任务可选任务集，不选则不归集", () => {
-  // 有任务集：下拉里先放「不归集」，再列现有集（集不属于池，只显示集名）
+test("TC-POOL-94 面板新建任务必须选任务集（池下拉已删）", () => {
+  // 有任务集：只剩任务集下拉，直接列现有集（集不属于池，只显示集名）
   // 建任务表单现在是「表单子视图」，不再和面板根层共存
   const card = buildPoolPanelCard(
     {
@@ -59,15 +59,23 @@ test("TC-POOL-94 面板新建任务可选任务集，不选则不归集", () => 
   );
   const form = ((card as any).body.elements as any[]).find((el) => el.name === "pool_new_form");
   assert.ok(form, "缺新建任务表单");
+  // 2026-12-14 黄智样要求「新建任务去掉选池子，直接选任务集」
+  assert.equal(
+    (form.elements as any[]).some((el: any) => el.name === "pool"),
+    false,
+    "新建任务表单不该再有池下拉",
+  );
   const select = (form.elements as any[]).find((el: any) => el.name === "collection");
   assert.ok(select, "有任务集时应出现任务集下拉");
+  assert.equal(select.required, true, "任务集必选");
   assert.deepEqual(
     (select.options as any[]).map((opt) => opt.value),
-    ["__none__", "测试集"],
+    ["测试集"],
+    "不再放「不归集」哨兵",
   );
-  assert.equal(select.options[1].text.content, "测试集", "集名全局唯一，不再带池后缀");
+  assert.equal(select.options[0].text.content, "测试集", "集名全局唯一，不再带池后缀");
 
-  // 不选 = 不归集（显式标记与空值都归成空串）
+  // 从旧卡片来的空值仍解析成空串（handler 会拦下并要求重选）
   assert.deepEqual(parsePoolPanelActionValue({ op: "new" }, { desc: "X", collection: "__none__" }), {
     op: "new",
     pool: "临时池",
@@ -82,13 +90,16 @@ test("TC-POOL-94 面板新建任务可选任务集，不选则不归集", () => 
     collection: "测试集",
   });
 
-  // 没建过任何集：不渲染一个只有「不归集」的下拉
+  // 没建过任何集：不给一个只能选「不归集」的下拉，改成「先建任务集」的入口
   const bare = buildPoolPanelCard(
     { tempCount: 0, versionCount: 0, collectionCount: 0, looseCount: 0 },
     { form: { kind: "new-task" } },
   );
   const bareForm = ((bare as any).body.elements as any[]).find((el) => el.name === "pool_new_form");
-  assert.equal((bareForm.elements as any[]).some((el: any) => el.name === "collection"), false);
+  assert.equal(bareForm, undefined, "没有任务集就不渲染建任务表单");
+  const bareText = JSON.stringify(bare.body);
+  assert.ok(bareText.includes("还没有任务集"), bareText.slice(0, 300));
+  assert.ok(bareText.includes("collection-new"), "要能直接去建集");
 });
 
 function makePool(): string {
@@ -269,9 +280,12 @@ test("TC-POOL-34 撤销支持序号，且 runPoolCommand 直接可用", () => {
 test("TC-POOL-35 命令说明讲清四页操作（不再教用户敲斜杠命令）", () => {
   const help = poolHelpText();
   // 2026-12-03 起任务池只保留 /pool：说明改成「哪一页能做什么」，不再列命令清单
-  for (const expect of ["任务页", "版本页", "任务集页", "设置页", "不再另发消息"]) {
+  for (const expect of ["任务页", "发版页", "任务集页", "设置页", "不再另发消息"]) {
     assert.ok(help.includes(expect), `说明缺少「${expect}」`);
   }
+  // 2026-12-14：池退役后建任务必须选集，说明里不能再说「可不选 = 不归集」
+  assert.ok(help.includes("建任务必须选任务集"), help);
+  assert.equal(help.includes("可不选"), false, help);
   for (const legacy of ["/pool-new", "/pool-undo", "/collection-new", "/version-new", "/stage-owners"]) {
     assert.equal(help.includes(legacy), false, `命令 ${legacy} 已并入面板，说明里不该再出现`);
   }
@@ -367,7 +381,7 @@ test("TC-POOL-38 面板就地刷新：2.0 结构 + 结果进折叠面板 + 提�
   assert.equal(elements.filter((el) => el.tag === "form").length, 0);
   // 子视图里只出现这一个表单，字段名不与参数表单的 v1/v2 撞（formValue 按 name 合并整卡）
   const formCard = buildPoolPanelCard(
-    { tempCount: 0, versionCount: 0, collectionCount: 0, looseCount: 0 },
+    { tempCount: 0, versionCount: 0, collectionCount: 1, looseCount: 0, collections: [{ name: "测试集" }] },
     { form: { kind: "new-task" } },
   ) as any;
   const forms = (formCard.body.elements as any[]).filter((el) => el.tag === "form");
@@ -417,17 +431,28 @@ test("TC-POOL-40 面板回调就地刷新：建任务/看清单都返回面板�
     mkdirSync(join(root, stage), { recursive: true });
   }
 
+  // 2026-12-14 起建任务必须选集：先建一个任务集，不选集则直接拒绝
+  assert.equal(ensureCollection(root, "测试集", new Date()).ok, true);
+  const rejected = (await handlePoolPanelAction({
+    action: { messageId: "om_x", chatId: "oc_x", operatorOpenId: "ou_x", value: { op: "new" } } as any,
+    panelAction: parsePoolPanelActionValue({ op: "new" }, { desc: "不选集的任务", collection: "" })!,
+    cwd: base,
+  })) as any;
+  assert.ok(rejected, "拒绝也要返回卡片（否则用户看不到原因）");
+  assert.ok(JSON.stringify(rejected.body).includes("必须先选任务集"), JSON.stringify(rejected.body).slice(0, 300));
+  assert.equal(readPoolTasks(root).length, 0, "没选集不该落盘");
+
   // 建任务：返回的卡片里带 ✅ 结果条，且任务真的落盘了
   const created = (await handlePoolPanelAction({
     action: { messageId: "om_x", chatId: "oc_x", operatorOpenId: "ou_x", value: { op: "new" } } as any,
-    panelAction: parsePoolPanelActionValue({ op: "new" }, { desc: "面板建的任务" })!,
+    panelAction: parsePoolPanelActionValue({ op: "new" }, { desc: "面板建的任务", collection: "测试集" })!,
     cwd: base,
   })) as any;
   assert.ok(created, "建任务后必须返回卡片（否则原卡片不刷新，用户看不到结果）");
   assert.equal(created.schema, "2.0");
   const notice = (created.body.elements as any[])[1];
   assert.ok(String(notice.content).startsWith("✅"), String(notice.content));
-  assert.ok(String(notice.content).includes("已加入临时池"), String(notice.content));
+  assert.ok(String(notice.content).includes("任务集：测试集"), String(notice.content));
   assert.equal(readPoolTasks(root).length, 1, "任务要真的写进需求池");
 
   // 看清单：结果是折叠面板，不是另一条消息

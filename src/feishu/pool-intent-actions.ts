@@ -74,11 +74,22 @@ export async function handleDraftAddCard({ action, transport, cwd }: CardInput):
     await transport.sendText(action.chatId, "还没有需求草稿。先在会话里把需求聊成形，我存好草稿后再发 /pool-add。");
     return;
   }
+  // 任务集必选（2026-12-14）：没选集就不落库 —— 草稿保留，用户选好后重新点一次即可
+  if (!draftAction.collection) {
+    await transport.sendText(
+      action.chatId,
+      "入池前请先选一个任务集：任务集是建群与发版的归属，不能再留空。草稿已保留，重新点一次卡片选好集再提交。",
+    );
+    return;
+  }
+  // 入池不再让用户选池（池已退役）：沿用草稿里的池，缺省临时池
+  const draftPool = draft.pool === "版本池" ? "版本池" : "临时池";
   const created = createPlannedTask(draftRoot, {
     desc: draft.desc,
     doc: draft.doc,
-    pool: draftAction.pool,
-    // 先建未归集，归集交给下面的 applyCollectionAssignment（保证建群与归属两步都在）
+    pool: draftPool,
+    // 集名先不写：归集交给下面的 applyCollectionAssignment（保证建群与归属两步都在）
+    collection: "",
     requester: action.operatorOpenId,
     requesterName: await resolveUserName(action.operatorOpenId ?? "", loadConfig()),
     now: new Date(),
@@ -89,22 +100,18 @@ export async function handleDraftAddCard({ action, transport, cwd }: CardInput):
   }
   // 落库成功立刻删草稿，避免下次 /pool-add 重复入池
   clearPoolDraft(draftCwd);
-  const lines = [`已按草稿入${draftAction.pool}：${created.id}`];
-  if (draftAction.collection) {
-    // 归集：写归属 + 建群（已有群则复用），阶段仍是规划中
-    const assigned = await applyCollectionAssignment({
-      transport,
-      cwd: draftCwd,
-      taskRef: created.id,
-      collection: draftAction.collection,
-      operatorOpenId: action.operatorOpenId,
-    });
-    lines.push(...assigned.lines);
-  } else {
-    lines.push("状态：规划中（未归集；后续说「把 R-xxx 加到 <任务集>」即可归集）");
-  }
+  const lines = [`已按草稿建任务：${created.id}（任务集：${draftAction.collection}）`];
+  // 任务集必选，到这里一定有集：写归属 + 建群（已有群则复用），阶段仍是规划中
+  const assigned = await applyCollectionAssignment({
+    transport,
+    cwd: draftCwd,
+    taskRef: created.id,
+    collection: draftAction.collection,
+    operatorOpenId: action.operatorOpenId,
+  });
+  lines.push(...assigned.lines);
   await transport.sendText(action.chatId, lines.join("\n"));
-  debugLog("feishu.pool.draft_added", { pool: draftAction.pool, collection: draftAction.collection });
+  debugLog("feishu.pool.draft_added", { pool: draftPool, collection: draftAction.collection });
 }
 
 /**

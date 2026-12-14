@@ -12,7 +12,6 @@ import { buttonRow, panelButton } from "./pool-panel-ui.ts";
 import {
   MAX_CARD_COLLECTIONS,
   MAX_FORM_MEMBERS,
-  NO_COLLECTION,
   POOL_PANEL_PAGES,
   pageOfForm,
   type PanelMember,
@@ -132,26 +131,20 @@ export function pagePanels(page: PoolPanelPage, options: { cwd?: string } = {}):
   }));
 }
 
-/** 建任务表单：字段名 desc / pool / collection，与参数表单的 v1/v2 不冲突 */
-function newTaskForm(stats: PoolPanelStats): Record<string, unknown> {
+/**
+ * 建任务表单：字段名 desc / collection，与参数表单的 v1/v2 不冲突。
+ *
+ * 2026-12-14 黄智样口径：不再让选池，任务集改为必选。
+ * 池（临时池 / 版本池）在 2026-12-09「按任务集发版」之后已经退役 —— 面板不显示池、
+ * 没有看池入口，选池只剩往 manifest 写一个没人读的字段；而任务集是建群与发版的唯一归属，
+ * 空着建出来的任务没人管。没有任何任务集时返回 undefined，由调用方渲染「先去建集」的入口。
+ */
+function newTaskForm(stats: PoolPanelStats): Record<string, unknown> | undefined {
   const collectionOptions = (stats.collections ?? []).slice(0, MAX_CARD_COLLECTIONS).map((item) => ({
     text: { tag: "plain_text", content: item.name },
     value: item.name,
   }));
-  const collectionSelect =
-    collectionOptions.length > 0
-      ? [
-          {
-            tag: "select_static",
-            name: "collection",
-            placeholder: { tag: "plain_text", content: "任务集（可不选 = 不归集）" },
-            options: [
-              { text: { tag: "plain_text", content: "不归集" }, value: NO_COLLECTION },
-              ...collectionOptions,
-            ],
-          },
-        ]
-      : [];
+  if (collectionOptions.length === 0) return undefined;
   return {
     tag: "form",
     name: "pool_new_form",
@@ -164,14 +157,11 @@ function newTaskForm(stats: PoolPanelStats): Record<string, unknown> {
       },
       {
         tag: "select_static",
-        name: "pool",
-        placeholder: { tag: "plain_text", content: "进哪个池（默认临时池）" },
-        options: [
-          { text: { tag: "plain_text", content: "临时池" }, value: "临时池" },
-          { text: { tag: "plain_text", content: "版本池" }, value: "版本池" },
-        ],
+        name: "collection",
+        placeholder: { tag: "plain_text", content: "任务集（必选）" },
+        options: collectionOptions,
+        required: true,
       },
-      ...collectionSelect,
       {
         tag: "button",
         name: "pool_new_submit",
@@ -284,9 +274,20 @@ export function formElements(
   options: { cwd?: string; stats: PoolPanelStats; members?: PanelMember[] },
 ): Array<Record<string, unknown>> {
   if (form.kind === "new-task") {
+    const built = newTaskForm(options.stats);
+    if (!built) {
+      // 没有任务集就没法建任务（任务集必选）：直接给建集入口，不渲染一个只有描述的表单
+      return [
+        {
+          tag: "markdown",
+          content: "**新建任务**\n还没有任务集。每条任务都要归属一个任务集，先在「任务集」页建一个再回来建任务。",
+        },
+        buttonRow([panelButton("＋新建任务集", { op: "form", kind: "collection-new" }, "primary")]),
+      ];
+    }
     return [
-      { tag: "markdown", content: "**新建任务**\n一句话说明要做什么，选好池（可不归集）。" },
-      newTaskForm(options.stats),
+      { tag: "markdown", content: "**新建任务**\n一句话说明要做什么，并选一个任务集（必选）。" },
+      built,
     ];
   }
   if (form.kind === "stage-owners") {

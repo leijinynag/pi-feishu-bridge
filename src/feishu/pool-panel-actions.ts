@@ -431,7 +431,7 @@ export async function handlePoolPanelAction(input: {
     });
   }
 
-  // op === "new"：直接建一条规划中任务（任务集可选，空串 = 不归集）
+  // op === "new"：直接建一条规划中任务（任务集必选；池已退役，统一写临时池）
   // 注意：这里必须显式判 op，不能当兜底 —— 之前写成兜底，任何未处理的新 op 都会建出一条空任务
   // 用字符串化的 op 比较：卡片可能来自旧版本 daemon，运行时会出现联合类型里没有的取值
   const opName: string = panelAction.op;
@@ -446,6 +446,14 @@ export async function handlePoolPanelAction(input: {
       },
     });
   }
+  if (!panelAction.collection.trim()) {
+    // 无 transport 的兜底分支同样拦空集：两个入口口径必须一致，不然后台会建出无人管的任务
+    return renderPoolPanel(root, {
+      cwd: input.cwd,
+      page: "tasks",
+      notice: { level: "error", content: "建任务必须先选任务集：先建一个任务集，再回来建任务。" },
+    });
+  }
   const created = createPlannedTask(root, {
     desc: panelAction.desc,
     pool: panelAction.pool,
@@ -457,7 +465,7 @@ export async function handlePoolPanelAction(input: {
   const notice: PoolPanelNotice = created.ok
     ? {
         level: "success",
-        content: `已加入${panelAction.pool}${panelAction.collection ? `（任务集：${panelAction.collection}）` : ""}：${created.id}，状态：规划中。点「推进到版本」把它推进到版本。`,
+        content: `已建任务 ${created.id}（任务集：${panelAction.collection}），状态：规划中。`,
       }
     : { level: "error", content: `建任务失败：${created.error}` };
   debugLog("feishu.pool.panel_new", { ok: created.ok, id: created.id, collection: panelAction.collection });

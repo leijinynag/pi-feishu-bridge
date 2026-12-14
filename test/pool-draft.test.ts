@@ -152,7 +152,7 @@ test("TC-POOL-54 入池：建任务写正文、草稿随即删除、再发一次
   }
 });
 
-test("TC-POOL-55 入池卡片：结构带池下拉 / 任务集输入框 / 确认按钮，回调解析默认临时池", () => {
+test("TC-POOL-55 入池卡片：池下拉已删，只选任务集 + 确认按钮，回调只认任务集", () => {
   const card = buildDraftIntakeCard(
     { title: "草稿入池", desc: "任务池支持草稿入池", doc: "背景说明", pool: "版本池" },
     false,
@@ -160,12 +160,16 @@ test("TC-POOL-55 入池卡片：结构带池下拉 / 任务集输入框 / 确认
   ) as any;
   const form = card.body.elements.find((e: any) => e.tag === "form");
   assert.equal(form.name, "draft_form");
-  const select = form.elements.find((e: any) => e.tag === "select_static");
-  assert.equal(select.name, "pool");
-  assert.deepEqual(select.options.map((o: any) => o.value), ["临时池", "版本池"]);
+  // 2026-12-14 黄智样要求「新建任务去掉选池子，直接选任务集」：池已退役，卡上不再有池下拉
+  assert.equal(
+    (form.elements as any[]).some((e: any) => e.name === "pool"),
+    false,
+    "入池卡不该再出现池下拉",
+  );
   const input = form.elements.find((e: any) => e.tag === "input");
   assert.equal(input.name, "collection");
   assert.equal(input.max_length, 30);
+  assert.equal(input.required, true, "任务集必选：还没建过集时也得自己打一个集名");
   const button = form.elements.find((e: any) => e.tag === "button");
   assert.equal(button.action_type, "form_submit");
   assert.equal(button.value.op, "draft-add");
@@ -174,9 +178,9 @@ test("TC-POOL-55 入池卡片：结构带池下拉 / 任务集输入框 / 确认
   assert.match(markdown, /草稿入池/);
   assert.match(markdown, /背景说明/);
 
-  assert.deepEqual(parseDraftIntakeValue({ op: "draft-add" }, {}), { pool: "临时池", collection: "" });
+  // 只解析任务集：旧卡片里残留的 pool 字段被忽略
+  assert.deepEqual(parseDraftIntakeValue({ op: "draft-add" }, {}), { collection: "" });
   assert.deepEqual(parseDraftIntakeValue({ op: "draft-add" }, { pool: "版本池", collection: "线上问题" }), {
-    pool: "版本池",
     collection: "线上问题",
   });
   // 别的操作不认（比如推进卡片、面板按钮）
@@ -188,25 +192,24 @@ test("TC-POOL-55 入池卡片：结构带池下拉 / 任务集输入框 / 确认
   assert.match(staleMarkdown, /可能已过时/);
 });
 
-test("TC-POOL-117 有现成任务集时入池卡的任务集变下拉，「不归集」不当集名写库", () => {
+test("TC-POOL-117 有现成任务集时入池卡的任务集变下拉，旧「不归集」哨兵不再当集名写库", () => {
   // 2026-12-03 用户要求「能改成下拉的也下拉」：手打集名容易打错还容易建出重复集
   const card = buildDraftIntakeCard({ title: "草稿", desc: "一句话" }, false, "2026-12-01T00:00:00.000Z", {
     collections: [{ name: "线上问题" }, { name: "性能优化" }],
   }) as any;
   const form = card.body.elements.find((e: any) => e.tag === "form");
   const selects = form.elements.filter((e: any) => e.tag === "select_static");
-  assert.equal(selects.length, 2, "池与任务集都是下拉");
-  const collection = selects.find((e: any) => e.name === "collection");
+  assert.equal(selects.length, 1, "只剩任务集一个下拉（池下拉 2026-12-14 已删）");
+  const collection = selects[0];
+  assert.equal(collection.name, "collection");
+  assert.equal(collection.required, true, "任务集必选");
   assert.deepEqual(
     collection.options.map((o: any) => o.value),
-    ["__none__", "线上问题", "性能优化"],
-    "第一项是「不归集」哨兵值，其后是现有集",
+    ["线上问题", "性能优化"],
+    "不再放「不归集」哨兵，直接列现有集",
   );
-  // 「不归集」是占位值，不能变成任务集名字
-  assert.deepEqual(parseDraftIntakeValue({ op: "draft-add" }, { pool: "版本池", collection: "__none__" }), {
-    pool: "版本池",
-    collection: "",
-  });
+  // 旧卡片残留的「不归集」哨兵仍归成空串（handler 会拦下并要求重选）
+  assert.deepEqual(parseDraftIntakeValue({ op: "draft-add" }, { collection: "__none__" }), { collection: "" });
 });
 
 test("TC-POOL-173 /set 解析：命令最短、集名可带；卡片把草稿的集与任务名预填好", () => {

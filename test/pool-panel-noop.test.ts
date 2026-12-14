@@ -155,7 +155,9 @@ test("TC-POOL-178 面板新建任务选了普通任务集：建任务即归集�
   }
 });
 
-test("TC-POOL-179 面板新建任务不选集：只建任务，不建群", async () => {
+test("TC-POOL-179 面板新建任务不选集：直接拒绝并提示，不建任务不建群", async () => {
+  // 2026-12-14 黄智样要求「新建任务去掉选池子，直接选任务集」：任务集改成必选，
+  // 不选集不能再建出一条无人管的任务，必须刷出提示让用户回去选
   const root = tempRoot();
   const prev = process.cwd();
   chdir(root);
@@ -167,13 +169,15 @@ test("TC-POOL-179 面板新建任务不选集：只建任务，不建群", async
         chatId: "oc_x",
         operatorOpenId: "ou_x",
         value: { op: "new" },
-        formValue: { desc: "不选集不建群", pool: "临时池", collection: "" },
+        formValue: { desc: "不选集不建群", collection: "" },
       } as any,
       transport: makeGroupTransport(calls),
     })) as any;
-    assert.ok(card);
-    const manifest = readOnlyManifest(root);
-    assert.equal(manifest.collection, "");
+    assert.ok(card, "必须返回卡片，不能静默");
+    const text = JSON.stringify(card.body);
+    assert.ok(text.includes("必须先选任务集"), text.slice(0, 300));
+    // 规划中一条任务都没建出来
+    assert.equal(readdirSync(join(root, "知识库", "需求池", "规划中")).length, 0, "没选集不该建任务");
     assert.equal(chatCreates(calls).length, 0, "没选集不该建群");
   } finally {
     chdir(prev);

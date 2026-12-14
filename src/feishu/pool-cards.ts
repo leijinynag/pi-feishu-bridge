@@ -1,7 +1,7 @@
 /**
  * 任务池的两类交互卡片：
  * - 「推进到版本」卡（多选任务 + 版本号）：斜杠命令没法勾选，勾选必须靠卡片控件；
- * - 「草稿入池」卡（选池 + 任务集）：聊到一半的东西不该直接落库，得用户点头。
+ * - 「草稿入池」卡（选任务集）：聊到一半的东西不该直接落库，得用户点头。
  *
  * 两张卡都已是 JSON 2.0（2026-12-03）：它们会被「面板就地换出」或从面板跳转过来，
  * 2.0 源卡返回 v1 会报 200830/200671，所以升到同一代结构。
@@ -184,11 +184,17 @@ export function buildPoolPushCard(
   };
 }
 
-/** 入池卡片提交后的动作：池 + 任务集 */
-export type DraftIntakeAction = { pool: "临时池" | "版本池"; collection: string };
+/**
+ * 入池卡片提交后的动作：任务集（必选）。
+ *
+ * 2026-12-14 黄智样口径：入池不再让用户选池 —— 池（临时池 / 版本池）已于 2026-12-09 随
+ * 「按任务集发版」退役，没有界面或流程读它；任务集反而必选（建群与发版的唯一归属）。
+ * 任务自己的 pool 继续沿用草稿里的值（缺省临时池），只是不再让用户选。
+ */
+export type DraftIntakeAction = { collection: string };
 
 /**
- * 生成「草稿入池」卡片：把 agent 存下的草稿展示出来，让用户选池与任务集。
+ * 生成「草稿入池」卡片：把 agent 存下的草稿展示出来，让用户选任务集。
  * 为什么不直接入池：聊到一半的东西不该变成正式任务，得用户点头才落库。
  */
 export function buildDraftIntakeCard(
@@ -208,8 +214,7 @@ export function buildDraftIntakeCard(
   if (stale) {
     body.push("", `> ⚠️ 这份草稿创建于 ${createdAt.slice(0, 10)}，可能已过时，落库前先看一眼。`);
   }
-  const defaultPool = draft.pool === "版本池" ? "版本池" : "临时池";
-  // 任务集：有现成集就给下拉（含「不归集」）；一个都没有才退回输入框（可顺手新建一个）
+  // 任务集必选（2026-12-14）：有现成集就给下拉；一个都没有才退回输入框（可顺手新建一个）
   const collectionChoices = (options.collections ?? [])
     .slice(0, MAX_CARD_COLLECTIONS)
     .map((item) => ({ text: { tag: "plain_text", content: item.name }, value: item.name }));
@@ -218,14 +223,16 @@ export function buildDraftIntakeCard(
       ? {
           tag: "select_static",
           name: "collection",
-          placeholder: { tag: "plain_text", content: "任务集（可不选 = 不归集）" },
-          options: [{ text: { tag: "plain_text", content: "不归集" }, value: NO_COLLECTION }, ...collectionChoices],
+          placeholder: { tag: "plain_text", content: "任务集（必选）" },
+          options: collectionChoices,
+          required: true,
         }
       : {
           tag: "input",
           name: "collection",
-          placeholder: { tag: "plain_text", content: "任务集（可留空，不存在会自动建）" },
+          placeholder: { tag: "plain_text", content: "任务集（必填，不存在会自动建）" },
           max_length: 30,
+          required: true,
         };
   return {
     schema: "2.0",
@@ -241,16 +248,6 @@ export function buildDraftIntakeCard(
           tag: "form",
           name: "draft_form",
           elements: [
-            {
-              tag: "select_static",
-              name: "pool",
-              // 默认值靠 placeholder 表达；未选时按草稿里的池（缺省临时池）算
-              placeholder: { tag: "plain_text", content: `进哪个池（默认${defaultPool}）` },
-              options: [
-                { text: { tag: "plain_text", content: "临时池" }, value: "临时池" },
-                { text: { tag: "plain_text", content: "版本池" }, value: "版本池" },
-              ],
-            },
             collectionField,
             {
               tag: "button",
@@ -273,18 +270,17 @@ export function buildDraftIntakeCard(
   };
 }
 
-/** 解析入池卡片回调；下拉未动时按临时池算，任务集可空 */
+/** 解析入池卡片回调：只认任务集（池已退役，任务改为沿用草稿里的池） */
 export function parseDraftIntakeValue(value: unknown, formValue?: unknown): DraftIntakeAction | undefined {
   const raw = (value ?? {}) as Record<string, unknown>;
   if (raw.op !== "draft-add") return undefined;
   const form = formValue && typeof formValue === "object" ? (formValue as Record<string, unknown>) : {};
-  const pool = form.pool === "版本池" ? "版本池" : "临时池";
-  // 下拉的「不归集」是占位值，不能当任务集名写进任务
+  // 下拉的「不归集」是旧卡片的占位值，不能当任务集名写进任务（旧卡片仍可能在会话里被点）
   const collection =
     typeof form.collection === "string" && form.collection.trim() !== NO_COLLECTION
       ? form.collection.trim().slice(0, 30)
       : "";
-  return { pool, collection };
+  return { collection };
 }
 
 /** `/set` 卡片提交后的动作：任务名 + 任务集（必填，集选错会建错群） */
@@ -407,14 +403,14 @@ export function poolHelpText(): string {
     "【任务池面板：全部操作都在卡片里点，不用记命令】",
     "任务集是独立分组（不属于任何池），可装任意池的任务，且允许并存多个。",
     "",
-    "**任务页** — 看临时池 / 看版本池 / 看全部任务 / 推进到版本 / ＋新建任务 / 改任务说明 / 撤销推进 / 任务换池 / 移入任务集 / 草稿入池 / 同步需求池",
-    "**版本页** — 新建版本 / 关闭版本（close 不做发版校验）/ 完成版本（先校验版本内需求全部已发生产，再播报到运营群）/ 版本清单与发版审查",
-    "**任务集页** — 看任务集 / ＋新建任务集 / 集改名 / 删除任务集 / 集内任务整体换池",
-    "**设置页** — 绑定阶段固定 @ 人（绑一次，之后任务流转到该阶段自动 @）/ 命令说明",
+    "**任务页** — 看全部任务 / ＋新建任务 / 改任务说明 / 移入任务集 / 移出任务集 / 任务改名 / 删除任务 / 最近删除 / 草稿入池 / 同步需求池",
+    "**发版页** — 发版并关闭任务集 / 任务集清单与发版审查",
+    "**任务集页** — 看任务集 / ＋新建任务集 / 集改名 / 并入其它集 / 删除任务集",
+    "**设置页** — 绑定阶段固定 @ 人 / 解绑阶段 @ 人 / 命令说明",
     "",
     "· 想直接把草稿放进任务集：发 `/set`（弹卡，任务名与任务集都已预填）",
     "· 所有操作点完结果直接显示在面板里，不再另发消息",
     "· 面板一次只显示一个表单，填完点执行；刷新后输入框会清空（飞书卡片限制）",
-    "· 建任务时任务集可不选（= 不归集），之后用「移入任务集」再归集",
+    "· 建任务必须选任务集（池已退役，不再让选）：选了即归集并自动建群",
   ].join("\n");
 }

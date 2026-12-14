@@ -8,13 +8,12 @@
  * 入口只有一个 `handlePoolCardCallback`：返回 `false` 表示「不是池卡片」，调用方继续往下判断。
  */
 import { debugLog } from "./debug.ts";
-import { loadConfig } from "./config.ts";
-import { resolveUserName } from "./user-name.ts";
 import { runPoolCommand } from "./requirement-pool.ts";
 import { parsePoolPanelActionValue, parsePoolPushActionValue } from "./pool-cards.ts";
 import { handlePoolPanelAction, renderCollectionsPage, renderPoolPanel, renderTaskListPanel } from "./pool-panel-actions.ts";
-import { collectionMembers, createPlannedTask, poolRootOf, promoteToVersion } from "./requirement-pool.ts";
+import { collectionMembers, poolRootOf, promoteToVersion } from "./requirement-pool.ts";
 import { applyCollectionAssignment, applyCollectionDelete } from "./collection-provision.ts";
+import { createPanelTaskWithCollection } from "./pool-panel-new-task.ts";
 import { handleCollectionSetCard, handleDraftAddCard, handleNlNewCard, withInferredSubmitOp } from "./pool-intent-actions.ts";
 import { provisionGroupsFor } from "./provision-groups.ts";
 import { isVersionClosed, matchExistingVersion } from "./versions.ts";
@@ -315,38 +314,44 @@ export async function handlePoolCardCallback(input: {
         panelAction.op === "form" && panelAction.kind === "stage-owners" && transport
           ? await resolveMemberDirectory(transport)
           : undefined;
+      // 2026-12-14 黄智样口径：建任务必选任务集（池已退役，任务集是建群与发版的唯一归属）。
+      // 提交侧再拦一次：表单里的 required 只对能触发校验的客户端生效，旧卡片与手工构造的回调都挡不住。
+      if (panelAction.op === "new" && !panelAction.collection.trim()) {
+        return renderPoolPanel(root, {
+          page: "tasks",
+          cwd: process.cwd(),
+          notice: {
+            level: "error",
+            content: "建任务必须先选任务集：先点「＋新建任务集」建一个，再回来建任务。",
+          },
+        });
+      }
       // 面板「新建任务」带了任务集（普通集或版本号形态的都算）：建任务后立刻归集，归集内部会建群
       // （2026-12-10 黄智样口径：选了集就要有群）。归集只写 collection、不改阶段，
       // 所以普通集不会被顺带推进。handlePoolPanelAction 拿不到 transport，建群只能在这一层做。
       if (transport && panelAction.op === "new" && panelAction.collection.trim()) {
         const panelCwd = process.cwd();
-        const created = createPlannedTask(root, {
+        const created = await createPanelTaskWithCollection({
+          transport,
+          root,
+          cwd: panelCwd,
           desc: panelAction.desc,
           pool: panelAction.pool,
-          collection: "",
-          requester: action.operatorOpenId,
-          requesterName: await resolveUserName(action.operatorOpenId ?? "", loadConfig()),
-          now: new Date(),
-        });
-        if (!created.ok || !created.id) {
-          return renderPoolPanel(root, {
-            page: "tasks",
-            cwd: panelCwd,
-            notice: { level: "error", content: `建任务失败：${created.error ?? "未知原因"}` },
-          });
-        }
-        const assigned = await assignSafely({
-          transport,
-          cwd: panelCwd,
-          taskRef: created.id,
           collection: panelAction.collection,
           operatorOpenId: action.operatorOpenId,
         });
-        debugLog("feishu.pool.panel_new_collection", { id: created.id, collection: panelAction.collection, ok: assigned.ok });
+        if (!created.ok) {
+          // 任务没建出来 → 提示条；建出来但归集失败 → 同样用提示条把「去任务集页再归集」说清
+          return renderPoolPanel(root, {
+            page: "tasks",
+            cwd: panelCwd,
+            notice: { level: "error", content: created.lines.join("\n") },
+          });
+        }
         return renderPoolPanel(root, {
           page: "tasks",
           cwd: panelCwd,
-          view: { title: `已建任务 ${created.id}`, content: assigned.lines.join("\n") },
+          view: { title: `已建任务 ${created.id}`, content: created.lines.join("\n") },
         });
       }
       // 面板「确认删除任务集」：要按阶段清字段、给版本集成员发群说明，必须在有 transport 的这一层走编排

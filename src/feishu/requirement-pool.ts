@@ -20,6 +20,7 @@ import {
   ensureCollection,
   findCollection,
   formatCollectionList,
+  isCollectionClosed,
   readCollections,
   removeCollectionRecord,
   writeCollectionsSafe,
@@ -433,6 +434,10 @@ export function createPlannedTask(
     // 任务集与池解耦（2026-12-03）：带集入池只登记集名，任务自己的 pool 照旧来自 input.pool
     const ensured = ensureCollection(poolRoot, collection, input.now);
     if (!ensured.ok) return { ok: false, error: ensured.error };
+    // 已关闭的集是发版完成后的冻结态：建任务直接落进去等于往台账里塞人，一律拒（2026-12-14）
+    if (isCollectionClosed(poolRoot, collection)) {
+      return { ok: false, error: `任务集「${collection}」已关闭，不能再收任务；换一个活跃的任务集或新建一个` };
+    }
   }
   const nowIso = input.now.toISOString();
   const manifest: Record<string, unknown> = {
@@ -767,6 +772,10 @@ export function moveTaskToCollection(
   // 任务集不属于池：建集时只传名字（任务自己的 pool 保持不变，可跨池归集）
   const ensured = ensureCollection(poolRoot, name, now);
   if (!ensured.ok) return { ok: false, error: ensured.error };
+  // 已关闭的集不能再收任务（2026-12-14）：/task-move 文本命令走这里，先前只有归集卡那边拦
+  if (isCollectionClosed(poolRoot, name)) {
+    return { ok: false, error: `任务集「${name}」已关闭，不能再收任务；新建一个活跃的任务集再移入` };
+  }
   data.collection = name;
   data.updated_at = now.toISOString();
   writeFileAtomic(join(dir, "manifest.json"), `${JSON.stringify(data, null, 2)}\n`);
@@ -1423,9 +1432,14 @@ export function runPoolCommand(
     case "collection-new": {
       const ensured = ensureCollection(pool.root, command.name, new Date());
       if (!ensured.ok) return ensured.error;
-      return ensured.created
-        ? `已新建任务集「${command.name}」。用 /task-move <任务ID> ${command.name} 把任务放进去（任务集与池无关，可加任意池的任务）。`
-        : `任务集「${command.name}」已存在，不用重复建。`;
+      if (ensured.created) {
+        return `已新建任务集「${command.name}」。用 /task-move <任务ID> ${command.name} 把任务放进去（任务集与池无关，可加任意池的任务）。`;
+      }
+      // 同名集已存在：已关闭的要明说不能收人（2026-12-14），否则「不用重复建」会让人以为拓它就能归集
+      if (isCollectionClosed(pool.root, command.name)) {
+        return `任务集「${command.name}」已关闭，不能再收任务：换个名字建新的，或先在面板任务集页把它删掉。`;
+      }
+      return `任务集「${command.name}」已存在，不用重复建。`;
     }
     case "collection-list":
       return formatCollectionList(pool.root, readPoolTasks(pool.root));

@@ -19,7 +19,7 @@ import { buildCollectionIntakeCard, parseCollectionIntakeValue, parseDraftIntake
 import { createPlannedTask, poolRootOf } from "./requirement-pool.ts";
 import { applyCollectionAssignment } from "./collection-provision.ts";
 import { clearPoolDraft, readPoolDraft } from "./pool-draft.ts";
-import { readCollections } from "./collections.ts";
+import { activeCollections, readCollections } from "./collections.ts";
 import type { FeishuTransport } from "./transport.ts";
 import type { FeishuCardAction } from "./types.ts";
 
@@ -146,7 +146,8 @@ export async function sendCollectionIntakeCard(input: {
     );
     return;
   }
-  const collections = readCollections(root).map((item) => ({ name: item.name }));
+  // /set 卡的目标集只列活跃集：已关闭的集冻结了收人，选进去会被 applyCollectionAssignment 拒掉
+  const collections = activeCollections(root).map((item) => ({ name: item.name }));
   const card = buildCollectionIntakeCard(draft, {
     collections,
     ...(input.collectionHint ? { collectionHint: input.collectionHint } : {}),

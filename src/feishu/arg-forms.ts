@@ -55,9 +55,17 @@ export type ArgFormPromoted = { id: string; name: string; stage: string; collect
 export type ArgFormData = {
   planning: PoolTask[];
   promoted: ArgFormPromoted[];
+  /** 全部任务集（含已关闭）：改名 / 删除 / 合并源集 / 完成版本要能选到冻结的集 */
   collections: ArgFormCollection[];
+  /** 只含活跃集：收任务的「目标集」下拉用它；未给时退回 collections（兼容老构造点与测试） */
+  activeCollections?: ArgFormCollection[];
   versions: ArgFormVersion[];
 };
+
+/** 收任务的目标集只能是活跃集：已关闭的集是冻结态，提交端也会拒 */
+function targetCollections(data: ArgFormData): ArgFormCollection[] {
+  return data.activeCollections ?? data.collections;
+}
 
 /** 每张卡的标题与说明；`hint` 会渲染成正文字，写清「不填会怎样」 */
 const FORM_META: Record<ArgFormKind, { title: string; hint: string }> = {
@@ -253,7 +261,7 @@ export function buildArgFormElements(
     });
   }
   if (kind === "task-move") {
-    const options = data.collections.slice(0, MAX_FORM_ITEMS).map((item) => plainOption(item.name, item.name));
+    const options = targetCollections(data).slice(0, MAX_FORM_ITEMS).map((item) => plainOption(item.name, item.name));
     if (options.length > 0) {
       // 预选该任务当前所在的集（2026-12-10 黄智样：打开表单要能看见它现在归在哪个集）
       elements.push(
@@ -277,7 +285,7 @@ export function buildArgFormElements(
     });
   }
   if (kind === "collection-merge") {
-    const options = data.collections.slice(0, MAX_FORM_ITEMS).map((item) => plainOption(item.name, item.name));
+    const options = targetCollections(data).slice(0, MAX_FORM_ITEMS).map((item) => plainOption(item.name, item.name));
     if (options.length > 0) {
       // 目标集不在这里替用户排除源集（静态下拉不能联动），选重了由 mergeCollection 报「相同」
       elements.push({

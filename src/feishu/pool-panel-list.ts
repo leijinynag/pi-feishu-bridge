@@ -58,6 +58,9 @@ function taskRowText(index: number | undefined, task: PoolTask, _showPool: boole
 /** 由已读到的任务列表算统计（调用方已有 tasks 时别再读一遍盘） */
 export function poolPanelStatsOf(root: string, tasks: PoolTask[]): PoolPanelStats {
   const collections = readCollections(root);
+  // 下拉只列活跃集：已关闭的集是发版完成后的冻结态，选进去会被提交端拒掉（2026-12-14 黄智样）。
+  // 顶部「任务集 N 个」仍数全部 —— 关掉的集也是集，用户要能看出它存在。
+  const active = collections.filter((c) => c.state !== "已关闭");
   return {
     tempCount: tasks.filter((t) => t.pool === "临时池").length,
     versionCount: tasks.filter((t) => t.pool === "版本池").length,
@@ -65,8 +68,8 @@ export function poolPanelStatsOf(root: string, tasks: PoolTask[]): PoolPanelStat
     collectionCount: collections.length,
     looseCount: tasks.filter((t) => !t.collection).length,
     planningCount: tasks.filter((t) => t.stage === PLANNING_STAGE_DIR).length,
-    // 新建任务时可下拉选任务集（可不选）
-    collections: collections.map((c) => ({ name: c.name })),
+    // 新建任务时下拉选任务集（必选，只列活跃集）
+    collections: active.map((c) => ({ name: c.name })),
   };
 }
 

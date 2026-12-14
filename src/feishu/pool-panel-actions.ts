@@ -12,7 +12,12 @@
  */
 import { debugLog } from "./debug.ts";
 import { loadConfig } from "./config.ts";
-import { ensureCollection, formatCollectionList, readCollections } from "./collections.ts";
+import {
+  ensureCollection,
+  formatCollectionList,
+  isCollectionClosed,
+  readCollections,
+} from "./collections.ts";
 import type { ArgFormData } from "./arg-forms.ts";
 import {
   allStageTasks,
@@ -57,6 +62,7 @@ export { LIST_PAGE_SIZE } from "./pool-panel-list.ts";
 
 /** 参数表单要的选项数据（与斜杠命令的参数卡片共用同一份结构） */
 export function readArgFormData(root: string): ArgFormData {
+  const all = readCollections(root);
   return {
     planning: readPoolTasks(root),
     promoted: promotedTaskList(root).map((task) => ({
@@ -67,7 +73,11 @@ export function readArgFormData(root: string): ArgFormData {
       // 未归集的也能在这里归集（2026-12-06 黄智样：所有任务都要能移到另一个任务集）。
       collection: task.collection,
     })),
-    collections: readCollections(root).map((item) => ({ name: item.name })),
+    // collections = 全部集（含已关闭）：改名 / 删除 / 合并源集 / 完成版本都要能选到已关闭的集，
+    // 冻结的是「收新成员」，不是「管理入口」本身。
+    collections: all.map((item) => ({ name: item.name })),
+    // activeCollections = 只留活跃：收任务的「目标集」只能选它们（选已关闭的会被提交端拒掉）
+    activeCollections: all.filter((item) => item.state !== "已关闭").map((item) => ({ name: item.name })),
     versions: readVersions(root).map((item) => ({ name: item.name, state: item.state })),
   };
 }
@@ -210,8 +220,10 @@ export async function handlePoolPanelAction(input: {
       });
     }
     // 草稿卡：任务集能下拉就不让手打（2026-12-03 用户要求「能下拉的都下拉」），
-    // 没有现成任务集时保留下拉里的「不归集」，避免字段消失
-    const collections = readCollections(root).map((item) => ({ name: item.name }));
+    // 只列活跃集：已关闭的集收不进新任务，列出来只会让用户选了被拒
+    const collections = readCollections(root)
+      .filter((item) => item.state !== "已关闭")
+      .map((item) => ({ name: item.name }));
     return buildDraftIntakeCard(draft, isDraftStale(draft), draft.createdAt, { collections });
   }
 
@@ -242,14 +254,22 @@ export async function handlePoolPanelAction(input: {
   if (panelAction.op === "collection-new") {
     // 任务集与池解耦（2026-12-03）：建集只给名字，不再有「挂在哪个池」
     const created = ensureCollection(root, panelAction.name, new Date());
-    const notice: PoolPanelNotice = created.ok
-      ? {
-          level: "success",
-          content: created.created
-            ? `已建任务集「${panelAction.name.trim()}」（独立分组，可加任意池的任务）。归集点「移入任务集」`
-            : `任务集「${panelAction.name.trim()}」已存在，不用重复建`,
-        }
-      : { level: "error", content: `建任务集失败：${created.error}` };
+    // 同名集已存在时不能一律说「不用重复建」：已关闭的同名集收不进任务（2026-12-14），
+    // 提示必须说清是「冻结」而不是「已就绪」，否则用户会以为建好了、直接拿它归集
+    const sameNameClosed = created.ok && !created.created && isCollectionClosed(root, panelAction.name);
+    const notice: PoolPanelNotice = !created.ok
+      ? { level: "error", content: `建任务集失败：${created.error}` }
+      : sameNameClosed
+        ? {
+            level: "error",
+            content: `任务集「${panelAction.name.trim()}」已关闭，不能再收任务：换个名字建新的，或先在任务集页把它删掉`,
+          }
+        : {
+            level: "success",
+            content: created.created
+              ? `已建任务集「${panelAction.name.trim()}」（独立分组，可加任意池的任务）。归集点「移入任务集」`
+              : `任务集「${panelAction.name.trim()}」已存在，不用重复建`,
+          };
     debugLog("feishu.pool.panel_collection_new", { ok: created.ok, created: created.created });
     return renderPoolPanel(root, { page: "collections", notice, cwd: input.cwd });
   }

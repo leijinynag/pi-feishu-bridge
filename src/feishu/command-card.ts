@@ -5,11 +5,13 @@
  * 用 `createCard(chatId)` 平铺发送，飞书把它落在**群主消息流**，用户在话题详情里
  * 根本看不到，只能回到群列表里找。
  *
- * 口径与 reply-card.ts 的 `resolveCardTarget` 保持一致：
- *   · 话题上下文（threadId / rootId / parentId 或 chatMode=topic）→ 回复原消息；
- *     飞书的 reply 接口会把消息归进该话题，卡片就出现在话题详情里。
- *   · 普通群与私聊继续平铺（create）—— 这两种场景里把卡片挂到回复链，
- *     会和回答卡挤成同一个回复簇，主聊天流只留最后一条预览，先到的卡看起来被刷掉。
+ * 口径与 reply-card.ts 的 `resolveCardTarget` 保持一致，也与 messages.ts 的
+ * `conversationKey` 同源：
+ *   · 话题群（chatMode=topic）→ 回复原消息；飞书的 reply 接口会把消息归进该话题，
+ *     卡片就出现在话题详情里。
+ *   · 普通群与私聊继续平铺（create）—— 普通群整群共用一个会话，引用回复不改变
+ *     会话归属，所以也不能因为带了 root/parent 就把卡挂进回复链；挂进回复链会和
+ *     回答卡挤成同一个回复簇，主聊天流只留最后一条预览，先到的卡看起来被刷掉。
  */
 import type { FeishuMessage } from "./types.ts";
 import type { FeishuTransport } from "./transport.ts";
@@ -17,15 +19,17 @@ import type { FeishuTransport } from "./transport.ts";
 /**
  * 这条消息是否处在话题（thread）上下文里。
  *
- * 判定与 messages.ts 的 `conversationKey` 同口径：有 threadId / rootId / parentId，
- * 或会话本身是话题群（chatMode=topic，此时消息自己就是话题的顶层消息）。
- * 私聊一律不算 —— 私聊没有话题，强行 reply 只会形成回复链。
+ * 判定与 messages.ts 的 `conversationKey` 同口径，**只看群类型**：
+ *   · 话题群（chatMode=topic）—— 是；消息自己就是所在话题的顶层消息（无 threadId 时）。
+ *   · 普通群 —— 不是。飞书普通群的引用回复也会带 rootId / parentId，但它们不改变
+ *     会话归属，卡片必须继续平铺，否则观感上又像「另开了一个会话」。
+ *   · 私聊 —— 不是：私聊没有话题，强行 reply 只会形成回复链。
  */
 export function isTopicMessage(
   msg: Pick<FeishuMessage, "chatType" | "chatMode" | "threadId" | "rootId" | "parentId">,
 ): boolean {
   if (msg.chatType === "p2p") return false;
-  return Boolean(msg.threadId || msg.rootId || msg.parentId || msg.chatMode === "topic");
+  return msg.chatMode === "topic";
 }
 
 /**

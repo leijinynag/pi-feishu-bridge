@@ -47,10 +47,22 @@ test("TC-BRIDGE-CMDCARD-01 私聊一律不算话题（即使事件带了 threadI
   assert.equal(isTopicMessage(msg({ chatType: "p2p", threadId: "omt_x" })), false);
 });
 
-test("TC-BRIDGE-CMDCARD-02 群聊带 threadId / rootId / parentId 都算话题", () => {
-  assert.equal(isTopicMessage(msg({ threadId: "omt_x" })), true);
-  assert.equal(isTopicMessage(msg({ rootId: "om_root" })), true);
-  assert.equal(isTopicMessage(msg({ parentId: "om_parent" })), true);
+test("TC-BRIDGE-CMDCARD-02 普通群即使带 threadId / rootId / parentId 也不算话题（引用回复不另开会话）", () => {
+  assert.equal(isTopicMessage(msg({ threadId: "omt_x" })), false);
+  assert.equal(isTopicMessage(msg({ rootId: "om_root" })), false);
+  assert.equal(isTopicMessage(msg({ parentId: "om_parent" })), false);
+  assert.equal(
+    isTopicMessage(msg({ chatMode: "group", rootId: "om_root", parentId: "om_parent" })),
+    false,
+  );
+});
+
+test("TC-BRIDGE-CMDCARD-02b 话题群里带回复链字段（同话题内引用回复）仍算话题", () => {
+  assert.equal(isTopicMessage(msg({ chatMode: "topic", rootId: "om_root" })), true);
+  assert.equal(
+    isTopicMessage(msg({ chatMode: "topic", parentId: "om_parent", threadId: "omt_t1" })),
+    true,
+  );
 });
 
 test("TC-BRIDGE-CMDCARD-03 话题群（chatMode=topic）无线程字段也算话题", () => {
@@ -60,8 +72,18 @@ test("TC-BRIDGE-CMDCARD-03 话题群（chatMode=topic）无线程字段也算话
 
 test("TC-BRIDGE-CMDCARD-04 话题内发卡走 replyCard（落进话题详情）", async () => {
   const { calls, transport } = fakeTransport();
-  await sendCommandCard({ transport, msg: msg({ threadId: "omt_x" }), card: { a: 1 } });
+  await sendCommandCard({ transport, msg: msg({ chatMode: "topic", threadId: "omt_x" }), card: { a: 1 } });
   assert.deepEqual(calls, ["reply:om_msg"]);
+});
+
+test("TC-BRIDGE-CMDCARD-04b 普通群的引用回复继续平铺 createCard", async () => {
+  const { calls, transport } = fakeTransport();
+  await sendCommandCard({
+    transport,
+    msg: msg({ chatMode: "group", rootId: "om_root", parentId: "om_parent" }),
+    card: { a: 1 },
+  });
+  assert.deepEqual(calls, ["create:oc_chat"]);
 });
 
 test("TC-BRIDGE-CMDCARD-05 普通群与私聊继续平铺 createCard", async () => {

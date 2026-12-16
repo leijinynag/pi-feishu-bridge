@@ -252,10 +252,16 @@ export class FeishuScheduleService {
     });
   }
 
-  /** 从触发命令的消息推出「通知到哪」：私聊就是本人，话题群要记住话题 */
+  /**
+   * 从触发命令的消息推出「通知到哪」：私聊就是本人，话题群要记住话题。
+   *
+   * 话题判定只看 `chatMode`（与 conversationKey / isTopicMessage 同口径）：
+   * 普通群的引用回复也带 root_id / parent_id，但它不改变会话归属，
+   * 定时结果必须回到群主消息流，不能挂到那条回复链上。
+   */
   private targetFromMessage(msg: FeishuMessage): { target: ScheduleTarget } {
     const threadMessageId = msg.chatMode === "topic"
-      ? msg.threadId || msg.rootId || msg.messageId
+      ? msg.threadId || msg.rootId || msg.parentId || msg.messageId
       : undefined;
     return {
       target: {

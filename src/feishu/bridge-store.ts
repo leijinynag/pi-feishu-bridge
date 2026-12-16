@@ -114,7 +114,16 @@ export class FeishuBridgeStore {
   }
 }
 
+/**
+ * 会话路由的「话题落点」。
+ *
+ * 口径与 messages.ts 的 `conversationKey` 一致：只有话题群才有话题落点。
+ * 普通群整群共用一个会话，引用回复（root_id / parent_id）不改变归属，
+ * **也不能继承路由里旧的 threadMessageId** —— 否则一条老线程卡会让该群后续
+ * 所有回答卡继续往回复簇里塞，看起来仍然像是「另开了一个会话」。
+ */
 function routeThreadMessageId(msg: FeishuMessage, previous?: FeishuRoute) {
+  if (msg.chatType === "group" && msg.chatMode !== "topic") return undefined;
   if (msg.rootId || msg.parentId) return msg.rootId || msg.parentId;
   if (previous?.threadMessageId) return previous.threadMessageId;
   if (msg.threadId || msg.chatMode === "topic") return msg.messageId;

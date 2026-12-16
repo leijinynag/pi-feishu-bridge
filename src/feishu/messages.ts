@@ -124,11 +124,26 @@ export function pruneRecentMap(map: Map<string, number>, now: number, ttlMs: num
   }
 }
 
+/**
+ * 这条消息归属哪个 Pi 会话（会话 key 的唯一来源）。
+ *
+ * 口径（owner 明确要求，别改）：
+ *   · 私聊 —— 一个私聊一个会话：`p2p:<senderOpenId>`。
+ *   · 话题群（chatMode=topic）—— 按话题分会话，话题根优先。
+ *   · 普通群 —— **整群共用一个会话**，引用回复不另起会话。
+ *
+ * 回归背景（2026-12）：飞书对引用/回复的消息一律原样透传 `root_id` / `parent_id`
+ * （普通群也是这样，见 transport.ts 的 message 映射）。早期实现把「有 root/parent」
+ * 排在 `chatMode === "topic"` 之前判定，于是普通群引用回复一次就换到
+ * `group:<chatId>:thread:<id>` 这个新 key，之前的上下文全断。
+ * 现在由群类型决定要不要分话题，普通群忽略 root/parent。
+ */
 export function conversationKey(msg: FeishuMessage) {
   if (msg.chatType === "p2p") return `p2p:${msg.senderOpenId}`;
-  const threadId = msg.threadId || msg.rootId || msg.parentId;
-  if (threadId) return `group:${msg.chatId}:thread:${threadId}`;
-  if (msg.chatMode === "topic") return `group:${msg.chatId}:thread:${msg.messageId}`;
+  if (msg.chatMode === "topic") {
+    const topicRoot = msg.threadId || msg.rootId || msg.parentId || msg.messageId;
+    return `group:${msg.chatId}:thread:${topicRoot}`;
+  }
   return `group:${msg.chatId}`;
 }
 

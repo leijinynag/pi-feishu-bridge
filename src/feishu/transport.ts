@@ -21,6 +21,9 @@ import type { WsConnectionStatus } from "./ws-status.ts";
 
 const TEXT_CHUNK_MAX_BYTES = 120 * 1024;
 
+/** 群类型查询失败的负缓存时长：缺 `im:chat` 权限时不要每条消息都打一次接口 */
+const CHAT_MODE_UNKNOWN_TTL_MS = 5 * 60_000;
+
 export class BotUnavailableError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -37,6 +40,12 @@ export class FeishuTransport {
   private wsFailed = false;
   private botOpenId: string | undefined;
   private readonly chatModeCache = new Map<string, "p2p" | "group" | "topic">();
+  /**
+   * chat_id → 本群类型查询失败（`unknown`）的过期时间戳。
+   * 缺 `im:chat` 权限的群不该每条消息都打一次 `im.chat.get`：失败只负缓存 5 分钟，
+   * 到期再试一次（期间靠 `thread_id` 兜底判话题，不会错判）。
+   */
+  private readonly chatModeUnknownUntil = new Map<string, number>();
   /** chat_id → 会话名（best-effort 缓存；空串表示查过但没名字，避免反复打接口） */
   private readonly chatNameCache = new Map<string, string>();
   /** 群头像状态同步定时器（每 5 分钟扫一遍需求池） */
@@ -567,22 +576,34 @@ export class FeishuTransport {
   }
 
   /**
-   * 群类型：p2p / group / topic。
-   * 拿不到（缺 `im:chat` 权限、网络错）返回 `"unknown"` 且**不写缓存**，
+   * 群类型：`p2p` / `group` / `topic`。
+   *
+   * “话题”的口径有两类，缺一不可：
+   *   · 话题群：`chat_mode === "topic"`；
+   *   · **话题模式群（官方推荐形态）：`chat_mode === "group"` + `group_message_type === "thread"`。
+   * 只看 `chat_mode` 的话，话题模式群会被当成普通群 → 整群并成一个会话、卡片平铺到主消息流。
+   *
+   * 拿不到（缺 `im:chat` 权限、网络错）返回 `"unknown"`（不写正向缓存），
    * 让上层退回「有 thread_id 即话题」的兜底判据（见 messages.isTopicContext）；
    * 这里不能当成 group：那会把话题群的每个话题都并进一个会话。
+   * 失败结果负缓存 `CHAT_MODE_UNKNOWN_TTL_MS`，避免每条消息都白打一次接口。
    */
   private async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic" | "unknown"> {
     if (chatType === "p2p") return "p2p";
     const cached = this.chatModeCache.get(chatId);
     if (cached) return cached;
+    if ((this.chatModeUnknownUntil.get(chatId) ?? 0) > Date.now()) return "unknown";
     try {
       const res = await this.sdkClient.im.v1.chat.get({ path: { chat_id: chatId } });
-      const mode = res?.data?.chat_mode === "topic" ? "topic" : "group";
+      const data = res?.data;
+      const isThreadModeGroup = data?.chat_mode === "group" && data?.group_message_type === "thread";
+      const mode = data?.chat_mode === "topic" || isThreadModeGroup ? "topic" : "group";
       this.chatModeCache.set(chatId, mode);
-      debugLog("feishu.chat.mode", { chatId, mode });
+      this.chatModeUnknownUntil.delete(chatId);
+      debugLog("feishu.chat.mode", { chatId, mode, chatMode: data?.chat_mode, groupMessageType: data?.group_message_type });
       return mode;
     } catch (error) {
+      this.chatModeUnknownUntil.set(chatId, Date.now() + CHAT_MODE_UNKNOWN_TTL_MS);
       debugLog("feishu.chat.mode_error", {
         chatId,
         error: error instanceof Error ? error.message : String(error),

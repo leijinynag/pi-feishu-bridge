@@ -90,6 +90,15 @@ const COMMAND_STARTUP_WINDOW_MS = 1000;
 const DISPATCHED_SLASH_COMMANDS = ["learn", "deploy-test"] as const;
 
 /** 判断本轮文本是否要派发（而不是透传给模型）：只看首个空白前的命令名 */
+/**
+ * 话题会话 key 的父级（群主会话）key：`group:<chat>:thread:<id>` → `group:<chat>`。
+ * 非话题 key（群主会话 / p2p）返回 undefined。
+ */
+export function parentConversationKey(key: string): string | undefined {
+  const idx = key.indexOf(":thread:");
+  return idx > 0 ? key.slice(0, idx) : undefined;
+}
+
 function shouldDispatchSlashCommand(text: string): boolean {
   const trimmed = text.trimStart();
   if (!trimmed.startsWith("/")) return false;
@@ -784,8 +793,8 @@ export class PiConversationRuntime implements ConversationRuntime {
     return native ? toRuntimeModel(native) : undefined;
   }
 
-  /** 内部使用的原生 Pi 模型（不跨出本适配器）。 */
-  private async getSelectedNativeModel(key: string) {
+  /** 解析某个 key 明确生效的模型：覆盖表 → 该 key 已加载会话的实际模型。不回落默认。 */
+  private async resolveExplicitModel(key: string) {
     const modelRuntime = await this.getModelRuntime();
     const selected = this.state.models?.[key];
     if (selected) {
@@ -796,6 +805,28 @@ export class PiConversationRuntime implements ConversationRuntime {
     if (cached) {
       return (await cached).model;
     }
+    return undefined;
+  }
+
+  /**
+   * 话题会话（引用回复产生的 `:thread:` key）继承所在群主会话的模型。
+   * 群里用 /model 切过模型后，引用消息新开的话题会话不会再回落到默认模型
+   * （2026-12-16 黄智样：BD 群话题回复变成 deepseek）。
+   */
+  private async resolveInheritedModel(key: string) {
+    const parentKey = parentConversationKey(key);
+    if (!parentKey) return undefined;
+    return this.resolveExplicitModel(parentKey);
+  }
+
+  /** 内部使用的原生 Pi 模型（不跨出本适配器）。 */
+  private async getSelectedNativeModel(key: string) {
+    const modelRuntime = await this.getModelRuntime();
+    const own = await this.resolveExplicitModel(key);
+    if (own) return own;
+    // 话题会话没有自己的模型设置时，继承群主会话的模型，再回落设置默认
+    const inherited = await this.resolveInheritedModel(key);
+    if (inherited) return inherited;
     // Check settings default model before falling back to first available
     if (this.defaultProvider && this.defaultModelId) {
       const defaultModel = modelRuntime.getModel(this.defaultProvider, this.defaultModelId);
@@ -1373,7 +1404,10 @@ export class PiConversationRuntime implements ConversationRuntime {
     const existingFile = this.state.sessions[key];
     const selected = this.state.models?.[key];
     const modelRuntime = await this.getModelRuntime();
-    const model = selected ? modelRuntime.getModel(selected.provider, selected.id) : undefined;
+    // 话题会话没有自己的模型设置时继承群主会话的模型（与 getSelectedNativeModel 同口径）
+    const model = selected
+      ? modelRuntime.getModel(selected.provider, selected.id)
+      : await this.resolveInheritedModel(key);
     const sessionManager = existingFile && existsSync(existingFile)
       ? SessionManager.open(existingFile, undefined, workspaceCwd)
       : SessionManager.create(workspaceCwd);

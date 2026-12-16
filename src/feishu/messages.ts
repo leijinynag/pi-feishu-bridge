@@ -3,7 +3,7 @@ import { parseRequirementListCommand, type RequirementListCommand } from "./requ
 import { parsePoolCommand, type PoolCommand } from "./requirement-pool.ts";
 import { parseSetupWizardCommand, type SetupWizardCommand } from "./setup-wizard.ts";
 import { parseStageOwnerCommand, type StageOwnerCommand } from "./stage-owners.ts";
-import type { FeishuAttachment, FeishuMessage, ParsedMessageInput } from "./types.ts";
+import type { ChatMode, FeishuAttachment, FeishuMessage, ParsedMessageInput } from "./types.ts";
 
 export type BotCommand =
   | { name: "new" }
@@ -124,6 +124,47 @@ export function pruneRecentMap(map: Map<string, number>, now: number, ttlMs: num
   }
 }
 
+/** 判定话题归属只需要这几个字段 */
+export type ChatModeFields = {
+  chatType?: "p2p" | "group";
+  chatMode?: ChatMode;
+  threadId?: string;
+  rootId?: string;
+  parentId?: string;
+};
+
+/**
+ * 这条群消息是否处在话题（thread）上下文里 —— 会话归属、卡片落点、定时落点共用这一个判据。
+ *
+ * 口径：
+ *   · 私聊 —— 不算（私聊没有话题，强行 reply 只会形成回复链）。
+ *   · 话题群（chatMode=topic）—— 算。
+ *   · 普通群（chatMode=group）—— 不算。飞书对普通群的引用回复也会透传 `root_id` /
+ *     `parent_id`，但它们不改变会话归属，忽略。
+ *   · `chatMode` 未知（`unknown`，或调用方没填）—— **退回 0.8.75 之前的口径：
+ *     只有飞书给了 `thread_id` 才算话题**。
+ *     为什么必须有这个兜底：`chatMode` 来自 `im:chat` 接口（`transport.getChatMode`），
+ *     而该权限在本仓是**非必需**（`setup-doctor` 里 required:false，扫码建应用也不申请）。
+ *     若缺权限就直接当普通群，话题群里会把所有话题并成一个会话、且回答卡
+ *     `createCard` 另开新话题。普通群的引用回复只带 root/parent、不带 thread_id，
+ *     所以这个兜底不会把「引用回复另起会话」的 bug 放回来。
+ */
+export function isTopicContext(msg: ChatModeFields): boolean {
+  if (msg.chatType === "p2p" || msg.chatMode === "p2p") return false;
+  if (msg.chatMode === "topic") return true;
+  if (msg.chatMode === "group") return false;
+  return Boolean(msg.threadId);
+}
+
+/**
+ * 话题根 id（会话 key 的后缀、卡片/定时任务的回复落点）。
+ * 非话题上下文返回 `undefined`。话题群优先话题标识，顶层消息用自身 id 当根。
+ */
+export function topicRootOf(msg: ChatModeFields & { messageId?: string }): string | undefined {
+  if (!isTopicContext(msg)) return undefined;
+  return msg.threadId || msg.rootId || msg.parentId || msg.messageId || undefined;
+}
+
 /**
  * 这条消息归属哪个 Pi 会话（会话 key 的唯一来源）。
  *
@@ -136,14 +177,13 @@ export function pruneRecentMap(map: Map<string, number>, now: number, ttlMs: num
  * （普通群也是这样，见 transport.ts 的 message 映射）。早期实现把「有 root/parent」
  * 排在 `chatMode === "topic"` 之前判定，于是普通群引用回复一次就换到
  * `group:<chatId>:thread:<id>` 这个新 key，之前的上下文全断。
- * 现在由群类型决定要不要分话题，普通群忽略 root/parent。
+ * 现在由群类型决定要不要分话题，普通群忽略 root/parent；群类型拿不到时可按
+ * `thread_id` 兜底（见 isTopicContext）。
  */
 export function conversationKey(msg: FeishuMessage) {
   if (msg.chatType === "p2p") return `p2p:${msg.senderOpenId}`;
-  if (msg.chatMode === "topic") {
-    const topicRoot = msg.threadId || msg.rootId || msg.parentId || msg.messageId;
-    return `group:${msg.chatId}:thread:${topicRoot}`;
-  }
+  const topicRoot = topicRootOf(msg);
+  if (topicRoot) return `group:${msg.chatId}:thread:${topicRoot}`;
   return `group:${msg.chatId}`;
 }
 

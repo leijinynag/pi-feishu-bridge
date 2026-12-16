@@ -9,6 +9,7 @@
  * - 本文件             校验输入、解析「在本会话创建」的目标、给用户回卡片
  */
 import { debugLog } from "./debug.ts";
+import { topicRootOf } from "./messages.ts";
 import {
   buildScheduleCard,
   buildScheduleFormCard,
@@ -255,14 +256,13 @@ export class FeishuScheduleService {
   /**
    * 从触发命令的消息推出「通知到哪」：私聊就是本人，话题群要记住话题。
    *
-   * 话题判定只看 `chatMode`（与 conversationKey / isTopicMessage 同口径）：
+   * 话题判定走 messages.topicRootOf（与 conversationKey / isTopicMessage 同源）：
    * 普通群的引用回复也带 root_id / parent_id，但它不改变会话归属，
-   * 定时结果必须回到群主消息流，不能挂到那条回复链上。
+   * 定时结果必须回到群主消息流，不能挂到那条回复链上；
+   * 群类型未知（缺 `im:chat` 权限）时退回按 thread_id 判，不丢话题。
    */
   private targetFromMessage(msg: FeishuMessage): { target: ScheduleTarget } {
-    const threadMessageId = msg.chatMode === "topic"
-      ? msg.threadId || msg.rootId || msg.parentId || msg.messageId
-      : undefined;
+    const threadMessageId = topicRootOf(msg);
     return {
       target: {
         chatId: msg.chatId,

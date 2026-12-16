@@ -163,11 +163,15 @@ export type FeishuBridgeState = {
   sent: Record<string, number>;
 };
 
+/** 群类型快照：`unknown` = 拿不到 chat_mode（见 transport.getChatMode） */
+export type ChatMode = "p2p" | "group" | "topic" | "unknown";
+
 export type FeishuMessage = {
   messageId: string;
   chatId: string;
   chatType: "p2p" | "group";
-  chatMode?: "p2p" | "group" | "topic";
+  /** 群类型；拿不到 `im:chat` 权限时为 `unknown`（上层按 thread_id 兜底） */
+  chatMode?: ChatMode;
   senderOpenId: string;
   msgType: string;
   content: string;

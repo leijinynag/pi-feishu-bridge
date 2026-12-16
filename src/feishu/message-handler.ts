@@ -5,7 +5,7 @@ import { debugLog } from "./debug.ts";
 import { guardNearDuplicate, isDuplicateContent } from "./dedupe-guard.ts";
 import { dispatchPoolIntent } from "./pool-intent-dispatch.ts";
 import { loadConfig } from "./config.ts";
-import { conversationKey, buildPromptWithQuote, parseMessageInput, stripRerunMarker } from "./messages.ts";
+import { conversationKey, buildPromptWithQuote, parseMessageInput, stripRerunMarker, topicRootOf } from "./messages.ts";
 import { buildPrompt } from "./message-prompt.ts";
 import { resolveUserName } from "./user-name.ts";
 import { ReplyCard, resolveCardTarget } from "./reply-card.ts";
@@ -196,14 +196,13 @@ export class FeishuMessageHandler {
       // 单卡：全程 header；流式参数来自 config/env
       const useStreaming = cfg?.streamingReply !== false;
       // 发到哪里由 resolveCardTarget 统一决定：普通会话平铺，话题群才 reply
-      // 话题落点按群类型判（同 conversationKey 口径）：普通群的引用回复不带走 thread
+      // 话题落点走 topicRootOf（与 conversationKey 同源）：普通群的引用回复不带走 thread，
+      // 群类型未知（缺 im:chat）时退回按 thread_id 判
       const route = this.bridgeStore?.getRoute(key) ?? {
         chatId: msg.chatId,
         chatType: msg.chatType,
         lastMessageId: msg.messageId,
-        threadMessageId: isTopicMessage(msg)
-          ? msg.threadId || msg.rootId || msg.parentId || msg.messageId
-          : undefined,
+        threadMessageId: topicRootOf(msg),
       };
       const card = new ReplyCard(key, resolveCardTarget(route), transport, {
         enabled: useStreaming,

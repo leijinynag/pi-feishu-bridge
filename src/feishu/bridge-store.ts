@@ -1,4 +1,5 @@
 import { getRuntimeSource, readJson, writeJson } from "./config.ts";
+import { isTopicContext } from "./messages.ts";
 import type { FeishuBridgeState, FeishuJobRoute, FeishuMessage, FeishuRoute } from "./types.ts";
 
 const DEFAULT_STATE: FeishuBridgeState = { version: 1, routes: {}, jobs: {}, sent: {} };
@@ -34,7 +35,8 @@ export class FeishuBridgeStore {
     this.write(state);
   }
 
-  getRoute(sessionKey: string): FeishuRoute | undefined {    return this.read().routes[sessionKey];
+  getRoute(sessionKey: string): FeishuRoute | undefined {
+    return this.read().routes[sessionKey];
   }
 
   bindJob(sessionKey: string, jobId: string, jobName?: string, sessionId?: string): FeishuJobRoute | undefined {
@@ -117,15 +119,16 @@ export class FeishuBridgeStore {
 /**
  * 会话路由的「话题落点」。
  *
- * 口径与 messages.ts 的 `conversationKey` 一致：只有话题群才有话题落点。
+ * 口径与 messages.ts 的 `isTopicContext` 一致：只有话题上下文才有话题落点。
  * 普通群整群共用一个会话，引用回复（root_id / parent_id）不改变归属，
  * **也不能继承路由里旧的 threadMessageId** —— 否则一条老线程卡会让该群后续
  * 所有回答卡继续往回复簇里塞，看起来仍然像是「另开了一个会话」。
+ * p2p 仍保持原行为（回复链），与本次修复无关，单独排期。
  */
 function routeThreadMessageId(msg: FeishuMessage, previous?: FeishuRoute) {
-  if (msg.chatType === "group" && msg.chatMode !== "topic") return undefined;
+  if (msg.chatType === "group" && !isTopicContext(msg)) return undefined;
   if (msg.rootId || msg.parentId) return msg.rootId || msg.parentId;
   if (previous?.threadMessageId) return previous.threadMessageId;
-  if (msg.threadId || msg.chatMode === "topic") return msg.messageId;
+  if (isTopicContext(msg)) return msg.messageId;
   return undefined;
 }

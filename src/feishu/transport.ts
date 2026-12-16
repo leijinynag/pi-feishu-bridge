@@ -566,7 +566,13 @@ export class FeishuTransport {
     }
   }
 
-  private async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic"> {
+  /**
+   * 群类型：p2p / group / topic。
+   * 拿不到（缺 `im:chat` 权限、网络错）返回 `"unknown"` 且**不写缓存**，
+   * 让上层退回「有 thread_id 即话题」的兜底判据（见 messages.isTopicContext）；
+   * 这里不能当成 group：那会把话题群的每个话题都并进一个会话。
+   */
+  private async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic" | "unknown"> {
     if (chatType === "p2p") return "p2p";
     const cached = this.chatModeCache.get(chatId);
     if (cached) return cached;
@@ -581,7 +587,7 @@ export class FeishuTransport {
         chatId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return "group";
+      return "unknown";
     }
   }
 

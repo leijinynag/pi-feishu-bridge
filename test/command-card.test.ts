@@ -18,6 +18,8 @@ function msg(patch: Partial<FeishuMessage>): FeishuMessage {
     messageId: "om_msg",
     chatId: "oc_chat",
     chatType: "group",
+    // transport 给每条消息都带上 chatMode；这里不要省，否则等于「群类型未知」
+    chatMode: "group",
     senderOpenId: "ou_user",
     msgType: "text",
     content: "{}",
@@ -65,6 +67,17 @@ test("TC-BRIDGE-CMDCARD-02b 话题群里带回复链字段（同话题内引用�
   );
 });
 
+test("TC-BRIDGE-CMDCARD-02c 群类型未知（缺 im:chat 权限）：带 threadId 才算话题", () => {
+  // 话题群拿不到 chat_mode 时必须靠 thread_id 兜底，否则卡会另开新话题
+  assert.equal(isTopicMessage(msg({ chatMode: "unknown", threadId: "omt_t1" })), true);
+  // 普通群的引用回复只带 root/parent，不误判成话题
+  assert.equal(isTopicMessage(msg({ chatMode: "unknown", rootId: "om_root" })), false);
+  assert.equal(isTopicMessage(msg({ chatMode: "unknown", parentId: "om_parent" })), false);
+  // 根本没 chatMode 字段（旧调用方/测试）等价于未知
+  assert.equal(isTopicMessage(msg({ chatMode: undefined, threadId: "omt_t1" })), true);
+  assert.equal(isTopicMessage(msg({ chatMode: undefined, rootId: "om_root" })), false);
+});
+
 test("TC-BRIDGE-CMDCARD-03 话题群（chatMode=topic）无线程字段也算话题", () => {
   assert.equal(isTopicMessage(msg({ chatMode: "topic" })), true);
   assert.equal(isTopicMessage(msg({ chatMode: "group" })), false);
@@ -84,6 +97,12 @@ test("TC-BRIDGE-CMDCARD-04b 普通群的引用回复继续平铺 createCard", as
     card: { a: 1 },
   });
   assert.deepEqual(calls, ["create:oc_chat"]);
+});
+
+test("TC-BRIDGE-CMDCARD-04c 群类型未知的话题消息（带 threadId）继续走 replyCard", async () => {
+  const { calls, transport } = fakeTransport();
+  await sendCommandCard({ transport, msg: msg({ chatMode: "unknown", threadId: "omt_t1" }), card: { a: 1 } });
+  assert.deepEqual(calls, ["reply:om_msg"]);
 });
 
 test("TC-BRIDGE-CMDCARD-05 普通群与私聊继续平铺 createCard", async () => {

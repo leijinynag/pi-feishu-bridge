@@ -587,8 +587,12 @@ export class FeishuTransport {
    * 让上层退回「有 thread_id 即话题」的兜底判据（见 messages.isTopicContext）；
    * 这里不能当成 group：那会把话题群的每个话题都并进一个会话。
    * 失败结果负缓存 `CHAT_MODE_UNKNOWN_TTL_MS`，避免每条消息都白打一次接口。
+   *
+   * **公开给上层复用**（schedule-service 的「改通知到这里」等落点判定）：群类型口径
+   * 必须与 `conversationKey` / `isTopicMessage` 同源，谁要判群形态都得走这里，
+   * 别再各自只看 `chat_mode`——只看 chat_mode 会把话题模式群当普通群。
    */
-  private async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic" | "unknown"> {
+  async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic" | "unknown"> {
     if (chatType === "p2p") return "p2p";
     const cached = this.chatModeCache.get(chatId);
     if (cached) return cached;

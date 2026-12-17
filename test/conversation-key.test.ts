@@ -193,6 +193,8 @@ function scheduleService(now: number) {
     replyCard: async () => "om_reply",
     replyText: async () => "om_text",
     requestApi: async () => ({ code: 0, data: { name: "测试群", chat_mode: "group" } }),
+    // 话题判定走 transport.getChatMode（与 conversationKey 同源）
+    getChatMode: async () => "group",
   } as unknown as FeishuTransport;
   const service = new FeishuScheduleService({
     store,

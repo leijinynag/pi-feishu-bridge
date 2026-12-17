@@ -49,6 +49,8 @@ function makeHarness(overrides: { now?: () => number; reply?: string } = {}) {
       return "om_text_2";
     },
     requestApi: async () => ({ code: 0, data: { name: "测试群", chat_mode: "group" } }),
+    // 话题判定走 transport.getChatMode（与 conversationKey 同源），这里当普通群
+    getChatMode: async () => "group",
   } as unknown as FeishuTransport;
 
   const conversations = {

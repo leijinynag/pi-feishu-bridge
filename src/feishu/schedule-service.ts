@@ -282,7 +282,7 @@ export class FeishuScheduleService {
     chatType: "p2p" | "group" | undefined,
     messageId?: string,
   ): Promise<ScheduleTarget> {
-    const info = await this.chatInfo(chatId);
+    const info = await this.chatInfo(chatId, chatType);
     const resolvedType = chatType ?? info.chatType ?? "group";
     return {
       chatId,
@@ -299,12 +299,37 @@ export class FeishuScheduleService {
     return info.name ? `群：${info.name}` : `群会话 ${chatId.slice(-6)}`;
   }
 
-  /** 问飞书要会话名与模式；接口失败一律降级，不让卡片渲染因为一个请求挂掉 */
-  private async chatInfo(chatId: string): Promise<{
+  /**
+   * 问飞书要会话名与群类型；接口失败一律降级，不让卡片渲染因为一个请求挂掉。
+   *
+   * **话题判定必须与 `conversationKey` / `isTopicMessage` 同源**，所以走
+   * `transport.getChatMode`：它认得官方推荐的话题模式群（`chat_mode=group` +
+   * `group_message_type=thread`）。只读 `chat_mode` 会把这类群当普通群 → 在话题里
+   * 点「改通知到这里」，结果会落到群主消息流而不是当前话题。
+   * 这里的 `chat_mode` 只用来猜私聊（按钮回调里没有 chatType），不参与话题判定。
+   */
+  private async chatInfo(chatId: string, chatType?: "p2p" | "group"): Promise<{
     name?: string;
     chatType?: "p2p" | "group";
     chatMode?: "p2p" | "group" | "topic";
   }> {
+    const transport = this.deps.getTransport();
+    if (!transport?.isRunning?.()) return {};
+    const [mode, meta] = await Promise.all([
+      transport.getChatMode(chatId, chatType ?? "group"),
+      this.chatMeta(chatId),
+    ]);
+    const isP2p = chatType === "p2p" || mode === "p2p" || meta.chatMode === "p2p";
+    return {
+      name: meta.name,
+      // unknown = 拿不到群信息（缺 im:chat 权限 / 网络错）：不谎报 group，留给调用方兜底
+      chatMode: isP2p ? "p2p" : mode === "unknown" ? undefined : mode,
+      chatType: isP2p ? "p2p" : mode === "unknown" ? undefined : "group",
+    };
+  }
+
+  /** 会话名（顺带带回原始 chat_mode，只给私聊判定用，不参与话题判定）；失败返回空 */
+  private async chatMeta(chatId: string): Promise<{ name?: string; chatMode?: string }> {
     const transport = this.deps.getTransport();
     if (!transport?.isRunning?.()) return {};
     try {
@@ -313,12 +338,9 @@ export class FeishuScheduleService {
         method: "GET",
       });
       if (res?.code && res.code !== 0) return {};
-      const mode = res?.data?.chat_mode;
-      const chatMode = mode === "p2p" || mode === "topic" ? mode : "group";
       return {
         name: res?.data?.name?.trim() || undefined,
-        chatMode,
-        chatType: chatMode === "p2p" ? "p2p" : "group",
+        chatMode: res?.data?.chat_mode,
       };
     } catch (error) {
       debugLog("feishu.schedule.chat_info_failed", {

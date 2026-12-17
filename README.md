@@ -81,6 +81,11 @@ pi install git:gitee.com/suveng/pi-feishu-bridge   # 国内更快
 > 话题群和话题模式群的每条话题消息都带 `thread_id`，所以分会话照常工作；普通群的引用回复只带 `root_id`/`parent_id`，不会因此另起会话。
 > 想完全准确（包括“改通知到这里”按会话类型判定）就补开 `im:chat` / `im:chat:read` / `im:chat:readonly` 任一权限。
 
+> **群类型缓存 5 分钟后自动过期**：群类型只从 `im.chat.get` 取，事件推送里没有。查到的结果按软 TTL 缓存
+> `FEISHU_CHAT_MODE_TTL_MS`（默认 300000 = 5 分钟），到期后下一条消息重新查一次，所以把普通群改成
+> 话题模式群（或改回来）**不用重启桥**，最多等一个 TTL 周期。要立刻生效就 `/feishu restart`；
+> 查询失败（缺权限）的负缓存仍是 5 分钟，与正向缓存互不影响。
+
 > **迁移说明**：修复前普通群的引用回复会各自落到 `group:<chatId>:thread:<id>` 这样的旧会话里。
 > 升级后新消息**不再命中**这些旧 key（旧会话成孤儿，不会自动合并），普通群路由里残留的旧 `threadMessageId`
 > 也会在群内**下一条消息到达时被清空**（不再粘性继承）；想找回旧上下文，用 `/resume` 手动切回对应的历史会话。
@@ -411,6 +416,7 @@ open.feishu.cn 官方文档 + `@larksuiteoapi/node-sdk` typed `vc.bot.*` + 一�
 | `FEISHU_INCLUDE_QUOTED_MESSAGE` | 回复/引用消息时是否带入原消息内容，默认 `true` |
 | `FEISHU_QUOTED_MESSAGE_MAX_CHARS` | 引用消息最多带入的字符数，默认 `8000` |
 | `FEISHU_SEND_MAX_RETRIES` | 飞书接口临时失败时的重试次数，默认 `2` |
+| `FEISHU_CHAT_MODE_TTL_MS` | 群类型（普通群 / 话题群）正向缓存时长（毫秒），默认 `300000`（5 分钟）；群形态变更最多等这么久自动生效，调大可省接口调用 |
 | `FEISHU_STREAMING_REPLY` | 是否启用 CardKit 单卡流式回复，默认 `true` |
 | `FEISHU_STREAM_PRINT_FREQUENCY_MS` | 流式逐字显示的刷新间隔，默认 `50` |
 | `FEISHU_STREAM_PRINT_STEP` | 每次显示的字符数，默认 `1` |

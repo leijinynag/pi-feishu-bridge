@@ -1,6 +1,6 @@
 {
   "name": "@suwenguang/pi-feishu-bridge",
-  "version": "0.8.78",
+  "version": "0.8.79",
   "description": "Feishu/Lark bridge for the Pi coding agent — chat with Pi from Feishu or Lark",
   "type": "module",
   "license": "MIT",

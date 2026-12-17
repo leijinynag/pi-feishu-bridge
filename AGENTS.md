@@ -81,3 +81,16 @@ npm test        # node --experimental-strip-types --import ./test/register.mjs -
 
 **只测纯逻辑是不够的**：卡片字段取值（如飞书输入框 `max_length` 上限 1000）只有服务端会校验，
 改卡片必须补 `test/schedule-cards.test.ts` 那类「结构 + 上限」用例，并做必红自检。
+
+## 测试约定：实例数据目录必须隔离
+
+`node --test` 的 cwd 就是仓库根，而 `src/feishu/config.ts` 在 import 时就按 cwd 定下
+`STATE_PI_PATH` 等常量（默认 `<工作区>/.pi/feishu/...`）。所以：
+
+- **`test/register.mjs` 已给每个测试进程兜底把 `FEISHU_DATA_DIR` 指到独立临时目录**（收口自动删除）。
+  新测试不要再靠临时 `HOME` 来隔离数据目录——`HOME` 对数据目录没有影响，
+  曾经因此把 `sessions["p2p:ou_test"]`、`models["model-runtime-selection-probe"]`
+  写进了真实的 `.pi/feishu/state.pi.json`。
+- 测试自己设 `FEISHU_DATA_DIR` 时以测试设的为准（兜底只在未设时生效）。
+- 子进程探针若要验「未设 FEISHU_DATA_DIR 时跟着 cwd 走」，记得把继承来的 `FEISHU_DATA_DIR` 剥掉
+  （见 `test/instance.test.ts` 的 `probe()`）。

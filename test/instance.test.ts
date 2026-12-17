@@ -23,13 +23,23 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const NODE = ["--experimental-strip-types", "-e"];
 
 /** 跑一段子进程探针，返回 stdout 解析后的对象（cwd / env 由调用方决定）。 */
-function probe(script: string, cwd: string, env: NodeJS.ProcessEnv, expectStatus = 0): { stdout: string; stderr: string; json?: any } {
+function probe(
+  script: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  expectStatus = 0,
+  options: { keepDataDir?: boolean } = {},
+): { stdout: string; stderr: string; json?: any } {
   // 默认剥掉 NODE_TEST_CONTEXT：否则探针会被当成测试进程而跳过迁移。
   // 要模拟「测试进程」本身时传 ALLOW_NODE_TEST_CONTEXT=1（下面会转成 NODE_TEST_CONTEXT=1）。
   const base = { ...process.env };
   delete base.NODE_TEST_CONTEXT;
   const childEnv: NodeJS.ProcessEnv = { ...base, ...env };
   delete childEnv.NODE_TEST_CONTEXT;
+  // 测试进程的 FEISHU_DATA_DIR 由 test/register.mjs 兜底设成临时目录（隔离用）；
+  // 这里的端到端探针要验「未设时跟着 cwd 走」的默认路径，所以默认剥掉（调用方常会
+  // 顺手 `...process.env`，带着它进来），只有真的想验显式覆盖时才 keepDataDir。
+  if (!options.keepDataDir) delete childEnv.FEISHU_DATA_DIR;
   if (childEnv.ALLOW_NODE_TEST_CONTEXT === "1") childEnv.NODE_TEST_CONTEXT = "1";
   delete childEnv.ALLOW_NODE_TEST_CONTEXT;
   const result = spawnSync(process.execPath, [...NODE, script], { cwd, env: childEnv, encoding: "utf8" });
@@ -120,11 +130,17 @@ test("端到端：设了 FEISHU_DATA_DIR 时落盘路径整体落到该目录", 
   const home = mkdtempSync(join(tmpdir(), "feishu-home-"));
   const instanceDir = join(home, "instance");
   try {
-    const { json } = probe(CONFIG_PROBE, REPO_ROOT, {
-      ...process.env,
-      HOME: home,
-      FEISHU_DATA_DIR: instanceDir,
-    });
+    const { json } = probe(
+      CONFIG_PROBE,
+      REPO_ROOT,
+      {
+        ...process.env,
+        HOME: home,
+        FEISHU_DATA_DIR: instanceDir,
+      },
+      0,
+      { keepDataDir: true },
+    );
     assert.equal(json.root, instanceDir);
     assert.equal(json.state, join(instanceDir, "state.pi.json"));
     assert.equal(json.config, join(instanceDir, "config.pi.json"));

@@ -49,6 +49,10 @@ function runFeishuCommand(command, extraExtensions = [], setup) {
         HOME: homeDir,
         USERPROFILE: homeDir,
         PI_CODING_AGENT_DIR: agentDir,
+        // 上面把继承来的 FEISHU_* 全剔了（不把真实实例配置漏给子进程），但实例数据目录
+        // 必须显式指向临时目录：cwd 就是仓库根，不隔离的话测试跑的扩展会把
+        // `models["model-runtime-selection-probe"]` 之类假数据写进真实 .pi/feishu/state.pi.json。
+        FEISHU_DATA_DIR: join(homeDir, "feishu-data"),
         PI_OFFLINE: "1",
       },
       encoding: "utf8",

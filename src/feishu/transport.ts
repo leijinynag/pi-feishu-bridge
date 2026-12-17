@@ -24,6 +24,30 @@ const TEXT_CHUNK_MAX_BYTES = 120 * 1024;
 /** 群类型查询失败的负缓存时长：缺 `im:chat` 权限时不要每条消息都打一次接口 */
 const CHAT_MODE_UNKNOWN_TTL_MS = 5 * 60_000;
 
+/**
+ * 群类型（`p2p` / `group` / `topic`）**正向**缓存的软 TTL（毫秒）。
+ *
+ * 群形态只体现在 `im.chat.get` 的 `chat_mode` / `group_message_type` 里，事件推送不带；
+ * 正向缓存若永不失效，群里从普通群改成话题模式群（或反过来）后要重启桥才认得新形态。
+ * 所以给一个软 TTL：到期后下一条消息重新查一次，查失败按既有规则退回 `unknown` 兜底。
+ *
+ * 可配：环境变量 `FEISHU_CHAT_MODE_TTL_MS`（正整数毫秒；非法值回落默认）。
+ * 调大可省接口调用，调小可让群形态变更更快被认出来。
+ */
+export const DEFAULT_CHAT_MODE_TTL_MS = 5 * 60_000;
+
+/** 解析群类型正向缓存 TTL：`FEISHU_CHAT_MODE_TTL_MS` 优先，非法/缺失回落默认。 */
+export function resolveChatModeCacheTtlMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.FEISHU_CHAT_MODE_TTL_MS?.trim();
+  if (!raw) return DEFAULT_CHAT_MODE_TTL_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_CHAT_MODE_TTL_MS;
+  return Math.floor(parsed);
+}
+
+/** 正向缓存条目：只缓存成功结果，带写入时间用于软 TTL 判定 */
+type ChatModeCacheEntry = { mode: "p2p" | "group" | "topic"; at: number };
+
 export class BotUnavailableError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -39,7 +63,8 @@ export class FeishuTransport {
   /** WS 终态失败标记（onError：重试耗尽/不可重试）。isRunning() 据此不再假装「运行中」。 */
   private wsFailed = false;
   private botOpenId: string | undefined;
-  private readonly chatModeCache = new Map<string, "p2p" | "group" | "topic">();
+  /** chat_id → 群类型正向缓存（带写入时间；超过 TTL 视为过期，见 DEFAULT_CHAT_MODE_TTL_MS） */
+  private readonly chatModeCache = new Map<string, ChatModeCacheEntry>();
   /**
    * chat_id → 本群类型查询失败（`unknown`）的过期时间戳。
    * 缺 `im:chat` 权限的群不该每条消息都打一次 `im.chat.get`：失败只负缓存 5 分钟，
@@ -586,7 +611,10 @@ export class FeishuTransport {
    * 拿不到（缺 `im:chat` 权限、网络错）返回 `"unknown"`（不写正向缓存），
    * 让上层退回「有 thread_id 即话题」的兜底判据（见 messages.isTopicContext）；
    * 这里不能当成 group：那会把话题群的每个话题都并进一个会话。
-   * 失败结果负缓存 `CHAT_MODE_UNKNOWN_TTL_MS`，避免每条消息都白打一次接口。
+   * 失败结果负缓存 `CHAT_MODE_UNKNOWN_TTL_MS`，避免每条消息都白打一次接口；
+   * 成功结果只软缓存 `FEISHU_CHAT_MODE_TTL_MS`（默认 5 分钟，见 `DEFAULT_CHAT_MODE_TTL_MS`），
+   * 到期后重取，群形态（普通群 ↔ 话题模式群）变更不必重启桥。
+   * 要立刻重取用 `refreshChatMode` / 丢缓存用 `invalidateChatMode`。
    *
    * **公开给上层复用**（schedule-service 的「改通知到这里」等落点判定）：群类型口径
    * 必须与 `conversationKey` / `isTopicMessage` 同源，谁要判群形态都得走这里，
@@ -595,14 +623,20 @@ export class FeishuTransport {
   async getChatMode(chatId: string, chatType: "p2p" | "group"): Promise<"p2p" | "group" | "topic" | "unknown"> {
     if (chatType === "p2p") return "p2p";
     const cached = this.chatModeCache.get(chatId);
-    if (cached) return cached;
+    if (cached) {
+      const age = Date.now() - cached.at;
+      if (age < resolveChatModeCacheTtlMs()) return cached.mode;
+      // 软过期：先丢掉再重取。过期条目不能继续当真——它正是「群形态变了却看不出」的来源。
+      this.chatModeCache.delete(chatId);
+      debugLog("feishu.chat.mode_expired", { chatId, mode: cached.mode, ageMs: age });
+    }
     if ((this.chatModeUnknownUntil.get(chatId) ?? 0) > Date.now()) return "unknown";
     try {
       const res = await this.sdkClient.im.v1.chat.get({ path: { chat_id: chatId } });
       const data = res?.data;
       const isThreadModeGroup = data?.chat_mode === "group" && data?.group_message_type === "thread";
       const mode = data?.chat_mode === "topic" || isThreadModeGroup ? "topic" : "group";
-      this.chatModeCache.set(chatId, mode);
+      this.chatModeCache.set(chatId, { mode, at: Date.now() });
       this.chatModeUnknownUntil.delete(chatId);
       debugLog("feishu.chat.mode", { chatId, mode, chatMode: data?.chat_mode, groupMessageType: data?.group_message_type });
       return mode;
@@ -614,6 +648,28 @@ export class FeishuTransport {
       });
       return "unknown";
     }
+  }
+
+  /**
+   * 主动丢掉某个群的群类型缓存（正向 + 失败负缓存）。
+   * 群形态刚变、或上层明确知道旧快照不可用时调；下次 `getChatMode` 会重新查接口。
+   */
+  invalidateChatMode(chatId: string): void {
+    this.chatModeCache.delete(chatId);
+    this.chatModeUnknownUntil.delete(chatId);
+  }
+
+  /**
+   * 显式刷新群类型：丢掉缓存后立刻重取，不必等软 TTL 到期。
+   * 判据与 `getChatMode` 完全同源（含“话题模式群”的两种口径）；查询失败时仍返回
+   * `unknown` 并写负缓存，不会谎报 `group`。
+   */
+  async refreshChatMode(
+    chatId: string,
+    chatType: "p2p" | "group" = "group",
+  ): Promise<"p2p" | "group" | "topic" | "unknown"> {
+    this.invalidateChatMode(chatId);
+    return this.getChatMode(chatId, chatType);
   }
 
   /**

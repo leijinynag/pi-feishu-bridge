@@ -25,6 +25,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "feishu-chatmode-"));
 process.env.FEISHU_DATA_DIR = dataDir;
 
 const { FeishuTransport } = await import("../src/feishu/transport.ts");
+const { DEFAULT_CHAT_MODE_TTL_MS, resolveChatModeCacheTtlMs } = await import("../src/feishu/transport.ts");
 const { conversationKey } = await import("../src/feishu/messages.ts");
 const { isTopicMessage } = await import("../src/feishu/command-card.ts");
 const { FeishuBridgeStore } = await import("../src/feishu/bridge-store.ts");
@@ -63,6 +64,9 @@ function makeTransport(handler: () => Promise<{ data: ChatData }>) {
       return calls;
     },
     mode: (chatId: string) => (transport as any).getChatMode(chatId, "group") as Promise<string>,
+    refresh: (chatId: string) => transport.refreshChatMode(chatId, "group"),
+    invalidate: (chatId: string) => transport.invalidateChatMode(chatId),
+    cache: () => (transport as any).chatModeCache as Map<string, { mode: string; at: number }>,
     unknownUntil: () => (transport as any).chatModeUnknownUntil as Map<string, number>,
   };
 }
@@ -252,4 +256,138 @@ test("TC-BRIDGE-CHATMODE-09 普通群里点「改通知到这里」仍回群主�
   const target = t.store.get(job.id)!.target;
   assert.equal(target.chatId, "oc_flat");
   assert.equal(target.threadMessageId, undefined, "普通群不能把通知挂到某条消息的回复链上");
+});
+
+/**
+ * 群类型**正向缓存软 TTL**（2026-12，第三轮：群形态变更必须能自己生效）。
+ *
+ * 背景：`getChatMode` 原先把成功结果永久缓存，群从普通群改成话题模式群（或反向）后
+ * 桥还按老形态走（整群并一个会话 / 卡片平铺），必须重启桥才认。现在缓存带写入时间，
+ * 超过 `FEISHU_CHAT_MODE_TTL_MS`（默认 5 分钟）自动重取；另给显式刷新入口
+ * （`refreshChatMode` / `invalidateChatMode`）。
+ *
+ * 负缓存（查询失败 → unknown 5 分钟）逻辑保持原样，见 TC-BRIDGE-CHATMODE-05/07。
+ */
+
+/** 临时调 TTL（解析函数每次都现读环境变量），收口还原 */
+async function withChatModeTtl<T>(ms: number | undefined, fn: () => Promise<T>): Promise<T> {
+  const previous = process.env.FEISHU_CHAT_MODE_TTL_MS;
+  if (ms === undefined) delete process.env.FEISHU_CHAT_MODE_TTL_MS;
+  else process.env.FEISHU_CHAT_MODE_TTL_MS = String(ms);
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.FEISHU_CHAT_MODE_TTL_MS;
+    else process.env.FEISHU_CHAT_MODE_TTL_MS = previous;
+  }
+}
+
+test("TC-BRIDGE-CHATMODE-10 TTL 未到期：继续走正向缓存，不重复打 im.chat.get", async () => {
+  await withChatModeTtl(60_000, async () => {
+    const t = makeTransport(async () => ({ data: { chat_mode: "group", group_message_type: "thread" } }));
+    assert.equal(await t.mode("oc_ttl_hit"), "topic");
+    assert.equal(await t.mode("oc_ttl_hit"), "topic");
+    assert.equal(await t.mode("oc_ttl_hit"), "topic");
+    assert.equal(t.calls, 1, "TTL 内的重复询问必须命中缓存");
+    // 缓存条目要带写入时间（TTL 判定靠它，缺了就等于永久缓存）
+    const entry = t.cache().get("oc_ttl_hit");
+    assert.ok(entry, "成功查询要写正向缓存");
+    assert.equal(entry!.mode, "topic");
+    assert.ok(typeof entry!.at === "number" && Date.now() - entry!.at < 60_000, "缓存条目必须记写入时间");
+  });
+});
+
+test("TC-BRIDGE-CHATMODE-11 TTL 到期后自动重取：群从普通群改成话题模式群能被认出来（不用重启桥）", async () => {
+  await withChatModeTtl(40, async () => {
+    let threadMode = false;
+    const t = makeTransport(async () => ({
+      data: threadMode ? { chat_mode: "group", group_message_type: "thread" } : { chat_mode: "group", group_message_type: "chat" },
+    }));
+
+    assert.equal(await t.mode("oc_ttl_expire"), "group");
+    assert.equal(t.calls, 1);
+    // TTL 内改群形态也不该立刻重取（否则和「永久缓存」对称地退化成每条都打接口）
+    threadMode = true;
+    assert.equal(await t.mode("oc_ttl_expire"), "group");
+    assert.equal(t.calls, 1, "TTL 内仍是缓存值");
+
+    // 等到期：下一条消息重新查接口，认出新的群形态
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(await t.mode("oc_ttl_expire"), "topic");
+    assert.equal(t.calls, 2, "TTL 到期必须重打 im.chat.get");
+
+    // 重取成功后写入新的时间戳：紧接着的询问回到缓存
+    assert.equal(await t.mode("oc_ttl_expire"), "topic");
+    assert.equal(t.calls, 2);
+  });
+});
+
+test("TC-BRIDGE-CHATMODE-12 显式刷新：refreshChatMode 立刻重取，invalidateChatMode 丢掉缓存", async () => {
+  await withChatModeTtl(60_000, async () => {
+    let mode: ChatData = { chat_mode: "group", group_message_type: "chat" };
+    const t = makeTransport(async () => ({ data: mode }));
+
+    assert.equal(await t.mode("oc_refresh"), "group");
+    assert.equal(await t.mode("oc_refresh"), "group");
+    assert.equal(t.calls, 1);
+
+    // 群形态变了，但 TTL 远未到期：显式刷新必须立刻重取
+    mode = { chat_mode: "group", group_message_type: "thread" };
+    assert.equal(await t.refresh("oc_refresh"), "topic");
+    assert.equal(t.calls, 2, "refreshChatMode 不能吃旧缓存");
+    assert.equal(await t.mode("oc_refresh"), "topic");
+    assert.equal(t.calls, 2, "刷新后回到缓存");
+
+    // 只失效不重取：条目被删，下一次 getChatMode 才查接口
+    mode = { chat_mode: "topic" };
+    t.invalidate("oc_refresh");
+    assert.equal(t.cache().has("oc_refresh"), false, "invalidateChatMode 必须清掉正向缓存");
+    assert.equal(await t.mode("oc_refresh"), "topic");
+    assert.equal(t.calls, 3);
+  });
+});
+
+test("TC-BRIDGE-CHATMODE-13 显式刷新遇上查询失败仍返回 unknown（不谎报 group），负缓存照旧", async () => {
+  await withChatModeTtl(60_000, async () => {
+    let fail = false;
+    const t = makeTransport(async () => {
+      if (fail) throw new Error("ECONNRESET");
+      return { data: { chat_mode: "group", group_message_type: "thread" } };
+    });
+
+    assert.equal(await t.mode("oc_refresh_fail"), "topic");
+    fail = true;
+    assert.equal(await t.refresh("oc_refresh_fail"), "unknown");
+    assert.equal(t.calls, 2);
+    // 刷新本身也走负缓存：紧接着的询问不再白打接口
+    assert.equal(await t.mode("oc_refresh_fail"), "unknown");
+    assert.equal(t.calls, 2);
+
+    // 失败后转成功：依然清负缓存、写正向缓存
+    t.invalidate("oc_refresh_fail");
+    fail = false;
+    assert.equal(await t.mode("oc_refresh_fail"), "topic");
+    assert.equal(t.unknownUntil().has("oc_refresh_fail"), false);
+    assert.equal(t.calls, 3);
+  });
+});
+
+test("TC-BRIDGE-CHATMODE-14 TTL 可配：默认 5 分钟，FEISHU_CHAT_MODE_TTL_MS 覆盖，非法值回落默认", async () => {
+  assert.equal(DEFAULT_CHAT_MODE_TTL_MS, 5 * 60_000);
+  assert.equal(resolveChatModeCacheTtlMs({}), DEFAULT_CHAT_MODE_TTL_MS);
+  assert.equal(resolveChatModeCacheTtlMs({ FEISHU_CHAT_MODE_TTL_MS: "  " }), DEFAULT_CHAT_MODE_TTL_MS);
+  assert.equal(resolveChatModeCacheTtlMs({ FEISHU_CHAT_MODE_TTL_MS: "60000" }), 60_000);
+  // 非法 / 非正数一律回落默认：0 会让每条消息都打接口，负数无意义
+  for (const bad of ["0", "-5", "abc", "NaN", "Infinity"]) {
+    assert.equal(resolveChatModeCacheTtlMs({ FEISHU_CHAT_MODE_TTL_MS: bad }), DEFAULT_CHAT_MODE_TTL_MS, `${bad} 应回落默认`);
+  }
+
+  // 真实 transport 也认这个环境变量：TTL 设成极小值后立刻过期重取
+  await withChatModeTtl(1, async () => {
+    const t = makeTransport(async () => ({ data: { chat_mode: "group", group_message_type: "chat" } }));
+    assert.equal(await t.mode("oc_env_ttl"), "group");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(await t.mode("oc_env_ttl"), "group");
+    assert.equal(t.calls, 2, "环境变量必须真的改变 TTL 行为");
+  });
 });

@@ -6,7 +6,6 @@
  */
 import {
   buildCardKitCardJson,
-  STOP_BUTTON_ELEMENT_ID,
   type ReplyCardStatus,
 } from "./card-builder.ts";
 import type { ProgressStepDetail } from "./progress-note.ts";
@@ -18,14 +17,8 @@ import { sendOversizeProgressCard } from "./oversize-progress-card.ts";
 import { debugLog } from "./debug.ts";
 import { withRetry } from "./retry.ts";
 
-type CardKitResponse = { code: number; msg: string; data?: any };
-
-/**
- * 卡片发到哪里：
- * - chatId：平铺成一条新消息（默认；多条 reply 会被飞书折叠成同一个回复簇，后到的盖住先到的）
- * - replyToMessageId：回复某条消息（话题群/回复链必须用这个，否则会新开话题）
- */
-export type CardKitTarget = { chatId: string } | { replyToMessageId: string };
+import { CardKitClient, type CardKitTarget } from "./cardkit-client.ts";
+export type { CardKitTarget } from "./cardkit-client.ts";
 
 /** CardKit 卡片可写入的状态（paused/answered 是中间态，允许重复全量更新） */
 export type CardKitCardStatus = Extract<
@@ -74,7 +67,8 @@ export type CardKitStreamOptions = {
 };
 
 export class CardKitStream {
-  private cardId: string | null = null;
+  private readonly client: CardKitClient;
+  private get cardId() { return this.client.cardId; }
   private fullText = "";
   private lastSent = "";
   /** 工具过程清单通道（内容 + 折叠面板标题） */
@@ -84,9 +78,6 @@ export class CardKitStream {
   /** 每步一个折叠面板的通道（仅 steps 档 + stepPanels 开启时） */
   private readonly stepPanelsChannel: StepPanelsChannel | null;
   private readonly subagentsEnabled: boolean;
-  private token: string | null = null;
-  private tokenExpiry = 0;
-  private sequence = 1;
   private interval: ReturnType<typeof setInterval> | null = null;
   private startPromise: Promise<void> | null = null;
   private closed = false;
@@ -101,9 +92,6 @@ export class CardKitStream {
   private readonly progressEnabled: boolean;
   private readonly progressCollapsed: boolean;
   private readonly onOutboundMessageId?: (messageId: string) => void;
-  private readonly appId: string;
-  private readonly appSecret: string;
-  private readonly domain: "feishu" | "lark";
   private readonly target: CardKitTarget;
   private readonly fallbackReply: (text: string) => Promise<void>;
 
@@ -115,9 +103,7 @@ export class CardKitStream {
     fallbackReply: (text: string) => Promise<void>,
     options?: CardKitStreamOptions,
   ) {
-    this.appId = appId;
-    this.appSecret = appSecret;
-    this.domain = domain;
+    this.client = new CardKitClient(appId, appSecret, domain);
     this.target = typeof target === "string" ? { replyToMessageId: target } : target;
     this.fallbackReply = fallbackReply;
     this.printFrequencyMs = Math.max(20, options?.printFrequencyMs ?? 50);
@@ -130,34 +116,27 @@ export class CardKitStream {
     this.progressEnabled = options?.progressEnabled === true;
     this.progressCollapsed = options?.progressCollapsed !== false;
     this.subagentsEnabled = options?.subagentsEnabled === true;
+    const transport = {
+      baseUrl: () => this.client.baseUrl(),
+      cardId: () => this.cardId ?? undefined,
+      getToken: () => this.client.getToken(),
+      nextSequence: () => this.client.nextSequence(),
+    };
     this.subagents = new ElementTextChannel(
-      {
-        enabled: this.subagentsEnabled,
-        collapsed: false,
-        baseUrl: () => this.baseUrl(),
-        cardId: () => this.cardId ?? undefined,
-        getToken: () => this.getToken(),
-        nextSequence: () => ++this.sequence,
-      },
+      { ...transport, enabled: this.subagentsEnabled, collapsed: false },
       "subagents",
     );
     this.progress = new ProgressChannel({
+      ...transport,
       enabled: this.progressEnabled,
       collapsed: this.progressCollapsed,
-      baseUrl: () => this.baseUrl(),
-      cardId: () => this.cardId ?? undefined,
-      getToken: () => this.getToken(),
-      nextSequence: () => ++this.sequence,
     });
     // 面板插在停止按钮之前：正文在上、过程在下，流式时正文不会被面板顶得乱跳
     this.stepPanelsChannel = options?.stepPanels
       ? new StepPanelsChannel({
           enabled: true,
           collapsed: false,
-          baseUrl: () => this.baseUrl(),
-          cardId: () => this.cardId ?? undefined,
-          getToken: () => this.getToken(),
-          nextSequence: () => ++this.sequence,
+          ...transport,
           // 插在正文之前：执行过程在上一行行长，正文在下，和终态卡位置一致
           insertBefore: () => (this.closed ? undefined : "content"),
           onDisabled: (reason) => options?.onStepPanelsDisabled?.(reason),
@@ -166,28 +145,10 @@ export class CardKitStream {
     this.onOutboundMessageId = options?.onOutboundMessageId;
   }
 
-  private baseUrl() {
-    return this.domain === "lark" ? "https://open.larksuite.com" : "https://open.feishu.cn";
-  }
-
-  private async getToken(): Promise<string> {
-    if (this.token && this.tokenExpiry > Date.now() + 60_000) return this.token!;
-    const res = await fetch(`${this.baseUrl()}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
-    });
-    const j = (await res.json()) as CardKitResponse & { tenant_access_token?: string; expire?: number };
-    if (j.code !== 0 || !j.tenant_access_token) throw new Error(`token: ${j.msg || res.status}`);
-    this.token = j.tenant_access_token;
-    this.tokenExpiry = Date.now() + (j.expire ?? 7200) * 1000;
-    return this.token!;
-  }
-
   private async start(): Promise<void> {
     if (this.closed || this.cardId || this.failed) return;
     await withRetry(async () => {
-      const t = await this.getToken();
+      const t = await this.client.getToken();
       // 必须带停止按钮；禁止只建 markdown 导致无法中止
       const card = buildCardKitCardJson({
         status: "running",
@@ -207,36 +168,7 @@ export class CardKitStream {
         printStep: this.printStep,
       });
 
-      const cr = await fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "card_json", data: JSON.stringify(card) }),
-      });
-      const c = (await cr.json()) as CardKitResponse;
-      if (c.code !== 0 || !c.data?.card_id) {
-        throw Object.assign(new Error(`create_card: ${c.msg || c.code}`), { code: c.code });
-      }
-      this.cardId = c.data.card_id as string;
-
-      // 平铺（create）还是回复（reply）：多条 reply 会被飞书折叠，见 CardKitTarget 说明
-      const isCreate = "chatId" in this.target;
-      const sendUrl = isCreate
-        ? `${this.baseUrl()}/open-apis/im/v1/messages?receive_id_type=chat_id`
-        : `${this.baseUrl()}/open-apis/im/v1/messages/${(this.target as { replyToMessageId: string }).replyToMessageId}/reply`;
-      const sr = await fetch(sendUrl, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...(isCreate ? { receive_id: (this.target as { chatId: string }).chatId } : {}),
-          msg_type: "interactive",
-          content: JSON.stringify({ type: "card", data: { card_id: this.cardId } }),
-        }),
-      });
-      const s = (await sr.json()) as CardKitResponse & { data?: { message_id?: string } };
-      if (s.code !== 0) {
-        throw Object.assign(new Error(`send_card: ${s.msg || s.code}`), { code: s.code });
-      }
-      const outboundId = s.data?.message_id;
+      const outboundId = await this.client.createAndSend(t, card, this.target);
       if (outboundId) this.onOutboundMessageId?.(outboundId);
       debugLog("feishu.cardkit.started", {
         cardId: this.cardId,
@@ -244,7 +176,7 @@ export class CardKitStream {
         stepPanels: this.stepPanelsChannel !== null,
         progressCollapsed: this.progressCollapsed,
         messageId: outboundId,
-        mode: isCreate ? "create" : "reply",
+        mode: "chatId" in this.target ? "create" : "reply",
         printFrequencyMs: this.printFrequencyMs,
         printStep: this.printStep,
       });
@@ -331,10 +263,10 @@ export class CardKitStream {
     const text = stripLocalFileMarkdown(stripLocalImageMarkdown(raw));
     if (!this.cardId || text === this.lastSent) return;
     try {
-      const t = await this.getToken();
-      const seq = ++this.sequence;
+      const t = await this.client.getToken();
+      const seq = this.client.nextSequence();
       const res = await fetch(
-        `${this.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}/elements/content/content`,
+        `${this.client.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}/elements/content/content`,
         {
           method: "PUT",
           headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
@@ -401,7 +333,7 @@ export class CardKitStream {
         if (this.progressEnabled) await this.progress.flush();
         // 给客户端一点时间把剩余字符打完
         await sleep(Math.max(200, this.printFrequencyMs * 4));
-        await this.stopStreaming();
+        await this.client.stopStreaming(this.fullText);
       }
       // putFinalCard 失败意味着卡片会永远停在「回复中」，补一条只带清单的消息
       // steps 必须一路传到底：终态卡上「执行过程」就靠它渲染，漏传等于过程凭空消失
@@ -437,40 +369,6 @@ export class CardKitStream {
     }
   }
 
-  /** 关闭 streaming_mode（只做一次） */
-  private async stopStreaming(): Promise<void> {
-    const t = await withRetry(() => this.getToken(), {
-      maxRetries: 3,
-      label: "feishu.cardkit.close_token",
-    });
-
-    // 收尾这一步必须重试：CardKit 卡的 header 还是「回复中」，
-    // 一次 fetch failed 就会让这张卡永远停在「回复中」，只能靠人手动忽略。
-    const settingsRes = await withRetry(() =>
-      fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}/settings`, {
-        method: "PATCH",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          settings: JSON.stringify({
-            config: {
-              streaming_mode: false,
-              summary: { content: (this.fullText.slice(0, 50) || "Pi").replace(/\s+/g, " ") },
-            },
-          }),
-          sequence: ++this.sequence,
-          uuid: `c_${this.cardId}_${this.sequence}`,
-        }),
-      }),
-      { maxRetries: 3, label: "feishu.cardkit.close_settings" },
-    );
-    if (!settingsRes.ok) {
-      debugLog("feishu.cardkit.settings_error", {
-        status: settingsRes.status,
-        body: (await settingsRes.text()).slice(0, 300),
-      });
-    }
-  }
-
   /**
    * 全量更新卡片正文与 header（不做流式收尾，可重复调用）。
    * 返回是否更新成功：失败时调用方要跑兜底流程（整卡超 30KB 时卡片会一直停在「回复中」）。
@@ -481,7 +379,7 @@ export class CardKitStream {
     steps?: ProgressStepDetail[],
   ): Promise<boolean> {
     if (!this.cardId) return false;
-    const t = await withRetry(() => this.getToken(), {
+    const t = await withRetry(() => this.client.getToken(), {
       maxRetries: 3,
       label: "feishu.cardkit.close_token",
     });
@@ -502,22 +400,7 @@ export class CardKitStream {
       // 子 agent 横幅：完成即移除，收尾时多半已经是空的
       subagents: this.subagentsEnabled ? this.subagents.snapshot() : undefined,
     });
-    const updateRes = await withRetry(() =>
-      fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}`, {
-        method: "PUT",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          card: {
-            type: "card_json",
-            data: JSON.stringify(finalCard),
-          },
-          sequence: ++this.sequence,
-          uuid: `u_${this.cardId}_${this.sequence}`,
-        }),
-      }),
-      { maxRetries: 3, label: "feishu.cardkit.close_update" },
-    );
-    const updateJson = (await updateRes.json().catch(() => ({}))) as CardKitResponse;
+    const { updateRes, updateJson } = await this.client.updateCard(t, finalCard);
     if (!updateRes.ok || (updateJson.code != null && updateJson.code !== 0)) {
       debugLog("feishu.cardkit.full_update_error", {
         status: updateRes.status,
@@ -548,8 +431,8 @@ export class CardKitStream {
   private async sendOversizeFallback(finalStatus: CardKitCardStatus): Promise<void> {
     if (!this.progressEnabled) return;
     await sendOversizeProgressCard({
-      baseUrl: this.baseUrl(),
-      getToken: () => this.getToken(),
+      baseUrl: this.client.baseUrl(),
+      getToken: () => this.client.getToken(),
       target: this.target,
       conversationKey: this.conversationKey,
       runId: this.runId,

@@ -16,6 +16,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "streamPrintStep",
   "streamPushIntervalMs",
   "messageDelivery",
+  "subagentStatusCard",
   "progressMode",
   "progressMaxLines",
   "progressTimeoutSeconds",
@@ -41,6 +42,8 @@ export type RuntimeConfigView = {
    * - interrupt：立即打断当前生成，用新消息开新一轮
    */
   messageDelivery?: "queue" | "interrupt";
+  /** 父轮结束后的后台子任务状态卡：auto（默认）| off */
+  subagentStatusCard?: "auto" | "off";
   /**
    * 工具执行过程展示档位（默认 off）：
    * - off：不展示，等价于改造前
@@ -107,6 +110,12 @@ export function parseRuntimeConfigValue(key: string, raw: string): ParseResult {
         return { ok: false, error: "messageDelivery 仅支持 queue | interrupt" };
       }
       return { ok: true, value: text as "queue" | "interrupt" };
+    }
+    case "subagentStatusCard": {
+      if (text !== "auto" && text !== "off") {
+        return { ok: false, error: "subagentStatusCard 仅支持 auto | off" };
+      }
+      return { ok: true, value: text as "auto" | "off" };
     }
     case "progressMode": {
       const allowed = ["off", "steps", "smart", "action", "timeout"] as const;
@@ -273,6 +282,7 @@ export function formatRuntimeConfig(cfg: RuntimeConfigView, overrides?: RuntimeO
     `streamPrintStep: ${cfg.streamPrintStep ?? ""}${mark("streamPrintStep")}`,
     `streamPushIntervalMs: ${cfg.streamPushIntervalMs ?? ""}${mark("streamPushIntervalMs")}`,
     `messageDelivery: ${cfg.messageDelivery ?? "queue"}${mark("messageDelivery")}`,
+    `subagentStatusCard: ${cfg.subagentStatusCard ?? "auto"}${mark("subagentStatusCard")}`,
     `progressMode: ${cfg.progressMode ?? "off"}${mark("progressMode")}`,
     `progressMaxLines: ${cfg.progressMaxLines ?? 50}${mark("progressMaxLines")}`,
     `progressTimeoutSeconds: ${cfg.progressTimeoutSeconds ?? 30}${mark("progressTimeoutSeconds")}`,

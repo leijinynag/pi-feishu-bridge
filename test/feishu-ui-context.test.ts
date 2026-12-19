@@ -96,6 +96,17 @@ test("notify：文本路由到 pushUiNotify", () => {
   assert.deepEqual(notified, ["一条通知"]);
 });
 
+test("setWidget：把 subagent-async 快照转发给 onWidget，其它 TUI 方法仍 no-op", () => {
+  const widgets: Array<[string, unknown]> = [];
+  const { deps } = fakeDeps({});
+  const ui = createFeishuUiContext({
+    ...deps,
+    onWidget: (key, content) => widgets.push([key, content]),
+  });
+  ui.setWidget("subagent-async", ["PI_SUBAGENT_ASYNC_JSON:{}"]);
+  assert.deepEqual(widgets, [["subagent-async", ["PI_SUBAGENT_ASYNC_JSON:{}"]]]);
+});
+
 test("TUI 专用方法 no-op 不抛错（飞书无对应物）", () => {
   const ui = createFeishuUiContext(fakeDeps({}).deps);
   assert.doesNotThrow(() => {

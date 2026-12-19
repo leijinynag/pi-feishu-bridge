@@ -251,6 +251,33 @@ export default function createPiFeishuExtension(pi: ExtensionAPI, options?: { ex
     if (!activeTransport) throw new Error("飞书连接未启动");
     await activeTransport.updateCard(messageId, card);
   });
+  // 父轮结束后的「后台子任务」状态卡：同一张卡原地更新，单写者由 SubagentStatusCardController 管
+  conversations.setSubagentStatusCardOps({
+    openCard: async (key, card) => {
+      const activeTransport = transport;
+      if (!activeTransport) {
+        debugLog("feishu.subagent.card_no_transport", { key });
+        return undefined;
+      }
+      const route = bridgeStore.getRoute(key);
+      if (!route) {
+        debugLog("feishu.subagent.card_no_route", { key });
+        return undefined;
+      }
+      const target = resolveCardTarget(route);
+      if ("chatId" in target && target.chatId) return activeTransport.createCard(target.chatId, card);
+      if (!route.lastMessageId) {
+        debugLog("feishu.subagent.card_no_anchor", { key });
+        return undefined;
+      }
+      return activeTransport.replyCard(route.lastMessageId, card);
+    },
+    updateCard: async (messageId, card) => {
+      const activeTransport = transport;
+      if (!activeTransport) return;
+      await activeTransport.updateCard(messageId, card);
+    },
+  });
   // 阶段「提前 @」：分析完成/开发完成那一刻由模型调 feishu_stage_notify 主动发，
   // 不等桥接那轮 5 分钟的目录轮询（轮询只能看到「已经进阶段了」，那时活儿已经开始了）。
   // 发送成功才记 noticed_stages；发失败不记，下次进阶段那条播报照旧 @ 人，不会漏通知。

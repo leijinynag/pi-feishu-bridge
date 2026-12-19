@@ -84,6 +84,12 @@ export type FeishuConfig = {
    * 可通过 /delivery 卡片或 /config messageDelivery 修改。
    */
   messageDelivery?: "queue" | "interrupt";
+  /**
+   * 父轮结束后的「后台子任务」状态卡开关（默认 auto）：
+   * - auto：仍有活跃后台子任务时自动发/维护一张卡片
+   * - off：不发状态卡（回复卡顶部横幅仍保留）
+   */
+  subagentStatusCard?: "auto" | "off";
   /** CardKit 客户端打印间隔 ms（默认 50） */
   streamPrintFrequencyMs?: number;
   /** CardKit 每次打印字符数（默认 1） */

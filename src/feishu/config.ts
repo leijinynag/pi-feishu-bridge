@@ -119,6 +119,7 @@ export const DEFAULT_CONFIG: Pick<
   | "streamMinChars"
   | "streamMaxBodyChars"
   | "messageDelivery"
+  | "subagentStatusCard"
 > = {
   domain: "feishu",
   groupPolicy: "open",
@@ -148,6 +149,7 @@ export const DEFAULT_CONFIG: Pick<
   streamingReply: true,
   // 正在生成时又收到新消息：默认排队（与历史行为一致），可改 interrupt 立即打断
   messageDelivery: "queue",
+  subagentStatusCard: "auto",
   // CardKit 客户端逐字打印
   streamPrintFrequencyMs: 50,
   streamPrintStep: 1,
@@ -313,6 +315,10 @@ function applyRuntimeDefaults(cfg: FeishuConfig): FeishuConfig {
     cardActionClockSkewMs: parsePositiveInt(cfg.cardActionClockSkewMs, DEFAULT_CONFIG.cardActionClockSkewMs!),
     streamingReply: cfg.streamingReply ?? DEFAULT_CONFIG.streamingReply,
     messageDelivery: cfg.messageDelivery ?? DEFAULT_CONFIG.messageDelivery,
+    subagentStatusCard:
+      cfg.subagentStatusCard === "off" || cfg.subagentStatusCard === "auto"
+        ? cfg.subagentStatusCard
+        : DEFAULT_CONFIG.subagentStatusCard,
     streamPrintFrequencyMs: cfg.streamPrintFrequencyMs ?? DEFAULT_CONFIG.streamPrintFrequencyMs,
     streamPrintStep: cfg.streamPrintStep ?? DEFAULT_CONFIG.streamPrintStep,
     streamPushIntervalMs: cfg.streamPushIntervalMs ?? DEFAULT_CONFIG.streamPushIntervalMs,
@@ -370,6 +376,7 @@ export function loadBaseConfig(): FeishuConfig | undefined {
       wsHandshakeTimeoutMs: parsePositiveInt(env("WS_HANDSHAKE_TIMEOUT_MS"), DEFAULT_CONFIG.wsHandshakeTimeoutMs!),
       wsPingTimeoutSec: parsePositiveInt(env("WS_PING_TIMEOUT_SEC"), DEFAULT_CONFIG.wsPingTimeoutSec!),
       streamingReply: parseBool(env("STREAMING_REPLY"), DEFAULT_CONFIG.streamingReply!),
+      subagentStatusCard: parseSubagentStatusCard(env("SUBAGENT_STATUS_CARD")),
       streamPrintFrequencyMs: parsePositiveInt(env("STREAM_PRINT_FREQUENCY_MS"), DEFAULT_CONFIG.streamPrintFrequencyMs!),
       streamPrintStep: parsePositiveInt(env("STREAM_PRINT_STEP"), DEFAULT_CONFIG.streamPrintStep!),
       streamPushIntervalMs: parsePositiveInt(env("STREAM_PUSH_INTERVAL_MS"), DEFAULT_CONFIG.streamPushIntervalMs!),
@@ -425,6 +432,10 @@ export function loadBaseConfig(): FeishuConfig | undefined {
     wsPingTimeoutSec: parsePositiveInt(cfg.wsPingTimeoutSec, DEFAULT_CONFIG.wsPingTimeoutSec!),
     streamingReply: cfg.streamingReply,
     messageDelivery: cfg.messageDelivery,
+    subagentStatusCard:
+      cfg.subagentStatusCard === "off" || cfg.subagentStatusCard === "auto"
+        ? cfg.subagentStatusCard
+        : undefined,
     streamPrintFrequencyMs: cfg.streamPrintFrequencyMs,
     streamPrintStep: cfg.streamPrintStep,
     streamPushIntervalMs: cfg.streamPushIntervalMs,
@@ -444,6 +455,10 @@ export function loadBaseConfig(): FeishuConfig | undefined {
 function parseCardActionMode(value: unknown): CardActionMode | undefined {
   if (value !== "webhook" && value !== "ws") return undefined;
   return value;
+}
+
+function parseSubagentStatusCard(value: unknown): "auto" | "off" | undefined {
+  return value === "off" || value === "auto" ? value : undefined;
 }
 
 /**

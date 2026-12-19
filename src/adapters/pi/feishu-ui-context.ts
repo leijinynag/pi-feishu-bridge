@@ -16,8 +16,9 @@
  *   返回 sentinel 整行 → walker 自动转 input，无需在此识别 sentinel 文案。
  * - select / input 返回 undefined = 用户取消（整轮被停止 / 打断 / 卡片发送失败）。
  *
- * 其余 TUI 专用方法（setWidget / custom / editor / theme …）在飞书里没有对应物，一律 no-op，
- * 与 pi 内置 noOpUIContext 同形，保证扩展调用任何 ui 方法都不抛错。
+ * 其余 TUI 专用方法（custom / editor / theme …）在飞书里没有对应物，一律 no-op，
+ * 与 pi 内置 noOpUIContext 同形；例外是 `setWidget`：RPC 模式下 pi-subagents 会用它推
+ * `subagent-async` 状态快照（`PI_SUBAGENT_ASYNC_JSON:`），这里转发给注入的 onWidget 回调。
  */
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AskOutcome, AskQuestion } from "../../feishu/ask.ts";
@@ -30,6 +31,8 @@ export type FeishuUiDeps = {
   askUser: (key: string, questions: AskQuestion[]) => Promise<AskOutcome>;
   /** 复用 PiConversationRuntime.pushUiNotify：notify 文本路由到当前飞书轮次 */
   pushUiNotify: (text: string) => void;
+  /** RPC 模式 widget 回调：pi-subagents 通过 setWidget("subagent-async", ["PI_SUBAGENT_ASYNC_JSON:…"]) 推送状态 */
+  onWidget?: (key: string, content: unknown) => void;
 };
 
 /** walker 选项行的分隔符（em dash 两侧空格），与 formatOptionLine 一致 */
@@ -125,7 +128,18 @@ export function createFeishuUiContext(deps: FeishuUiDeps): ExtensionUIContext {
     setWorkingVisible: () => {},
     setWorkingIndicator: () => {},
     setHiddenThinkingLabel: () => {},
-    setWidget: () => {},
+    // RPC 模式下 pi-subagents 用 setWidget("subagent-async", ["PI_SUBAGENT_ASYNC_JSON:…"]) 推实时快照；
+    // 其它扩展/其它 key 的 widget 仍然忽略（飞书没有终端 widget 区域）。
+    setWidget: (key: string, content?: unknown) => {
+      try {
+        deps.onWidget?.(key, content);
+      } catch (error) {
+        debugLog("feishu.ui.set_widget_error", {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
     setFooter: () => {},
     setHeader: () => {},
     setTitle: () => {},

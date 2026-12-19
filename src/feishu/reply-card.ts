@@ -78,6 +78,8 @@ export type ReplyCardSink = {
   pauseForAsk(note?: string): Promise<void>;
   /** 问答结束：把暂停卡翻成「已选择」，再开一段新的回复卡 */
   resume(): Promise<void>;
+  /** 可选：外部子任务状态源（由会话级 monitor 提供，优先于本地 tool 事件横幅） */
+  setSubagentStatusSource?(source?: () => string): void;
 };
 
 /** 转发给外部：卡片流式与过程展示的参数都在 reply-card-options.ts 里解析 */
@@ -134,6 +136,31 @@ function sanitizeBody(raw: string): string {
   const cleaned = stripLocalFileMarkdown(stripLocalImageMarkdown(leak.cleaned)).trimEnd();
   const notice = toolTagLeakNotice(leak.leaked[0]);
   return cleaned ? `${cleaned}\n\n${notice}` : notice;
+}
+
+/** subagent 工具结果判定：默认异步时入参可能不写 async，以 result.details/text 为准 */
+export function extractSubagentResultInfo(result: unknown): { text: string; isAsync?: boolean } {
+  const text = extractToolResultText(result);
+  const details = result && typeof result === "object"
+    ? (result as { details?: unknown }).details
+    : undefined;
+  const detailRecord = details && typeof details === "object" ? details as Record<string, unknown> : undefined;
+  let isAsync: boolean | undefined;
+  if (detailRecord) {
+    const results = Array.isArray(detailRecord.results) ? detailRecord.results : [];
+    const hasAsyncChild = results.some((item) => item && typeof item === "object"
+      && (((item as Record<string, unknown>).async === true) || typeof (item as Record<string, unknown>).asyncId === "string"));
+    if (detailRecord.async === true || detailRecord.async === "true") isAsync = true;
+    else if (typeof detailRecord.asyncId === "string" && detailRecord.asyncId.trim()) isAsync = true;
+    else if (typeof detailRecord.asyncDir === "string" && detailRecord.asyncDir.trim()) isAsync = true;
+    else if (hasAsyncChild) isAsync = true;
+    else if (detailRecord.async === false || detailRecord.async === "false") isAsync = false;
+  }
+  const explicitFalse = detailRecord?.async === false || detailRecord?.async === "false";
+  if (isAsync !== true && !explicitFalse && (/\bDetached\.|\bAsync(?: workflow)?:/i.test(text) || /async-subagent-runs\//.test(text))) {
+    isAsync = true;
+  }
+  return { text, isAsync };
 }
 
 /** 工具结果里的纯文本（subagent 异步返回里有 run id 与 asyncDir） */
@@ -205,6 +232,10 @@ export class ReplyCard implements ReplyCardSink {
   private readonly key: string;
   private readonly target: ReplyCardTarget;
   private readonly transport: ReplyCardTransport;
+  /** 会话级子任务状态源（widget 快照/RPC 兜底产生的横幅文本） */
+  private subagentStatusSource?: () => string;
+  /** 当前正在跑的 subagent_wait 工具调用 id（结束/打断时清掉等待进度行） */
+  private waitToolCallId?: string;
 
   constructor(
     key: string,
@@ -232,6 +263,20 @@ export class ReplyCard implements ReplyCardSink {
 
   get messageId() {
     return this.segmentMessageId;
+  }
+
+  /** 由会话适配器注入：优先使用会话级子任务快照生成横幅（本地 tool 事件仍作兜底） */
+  setSubagentStatusSource(source?: () => string) {
+    this.subagentStatusSource = source;
+  }
+
+  private renderSubagentBanner(now = Date.now()): string {
+    const external = this.subagentStatusSource?.()?.trim() ?? "";
+    const local = this.subagents.render(now);
+    if (!external) return local;
+    if (!local) return external;
+    const progressLine = local.split("\n").find((line) => line.startsWith("⏳"));
+    return progressLine ? `${external}\n${progressLine}` : external;
   }
 
   async start() {
@@ -293,7 +338,7 @@ export class ReplyCard implements ReplyCardSink {
       }));
       // 子 agent 横幅同理：靠 tick 刷「已跑 Ns」，事件本身不会再来
       this.cardkit.setStepPanelsSource(() => this.tracker.stepDetails());
-      this.cardkit.setSubagentsSource(() => this.subagents.render());
+      this.cardkit.setSubagentsSource(() => this.renderSubagentBanner());
       debugLog("feishu.reply_card.cardkit_ready", {
         key: this.key,
         runId: this.runId,
@@ -357,6 +402,7 @@ export class ReplyCard implements ReplyCardSink {
       toolName?: string;
       args?: unknown;
       result?: unknown;
+      partialResult?: unknown;
       isError?: boolean;
       message?: unknown;
     };
@@ -392,8 +438,9 @@ export class ReplyCard implements ReplyCardSink {
   /**
    * 维护子 agent 横幅。
    *
-   * 数据只有两路：`subagent` 工具调用（派了谁）与完成通知（谁回来了）。
-   * 不订阅跨扩展事件总线 —— 飞书会话的扩展跑在各自的 loader 里，总线不互通。
+   * 数据来源：`subagent` 工具调用（派了谁）、工具结果（默认异步的真实判定）、
+   * `subagent_wait` 的 tool_execution_update（等待进度）、完成通知（谁回来了）；
+   * 会话级快照通过 `setSubagentStatusSource` 注入，优先于这里的本地兜底。
    */
   private trackSubagents(event: {
     type?: string;
@@ -401,22 +448,45 @@ export class ReplyCard implements ReplyCardSink {
     toolName?: string;
     args?: unknown;
     result?: unknown;
+    partialResult?: unknown;
     isError?: boolean;
     message?: unknown;
   }) {
     if (event.type === "tool_execution_start") {
-      if (event.toolName !== "subagent") return;
-      this.subagents.startFromToolArgs(String(event.toolCallId ?? ""), event.args);
+      if (event.toolName === "subagent") {
+        this.subagents.startFromToolArgs(String(event.toolCallId ?? ""), event.args);
+        return;
+      }
+      if (event.toolName === "subagent_wait") {
+        this.waitToolCallId = String(event.toolCallId ?? "");
+        this.subagents.setToolProgress("等待子任务返回进度…");
+      }
+      return;
+    }
+    if (event.type === "tool_execution_update") {
+      if (event.toolName !== "subagent_wait" && event.toolName !== "subagent") return;
+      const text = extractToolResultText(event.partialResult).replace(/\s+/g, " ").trim();
+      if (!text) return;
+      if (event.toolName === "subagent_wait") this.waitToolCallId = String(event.toolCallId ?? "");
+      this.subagents.setToolProgress(text);
       return;
     }
     if (event.type === "tool_execution_end") {
+      if (event.toolName === "subagent_wait") {
+        if (!event.toolCallId || event.toolCallId === this.waitToolCallId) {
+          this.waitToolCallId = undefined;
+          this.subagents.setToolProgress(undefined);
+        }
+        return;
+      }
       if (event.toolName !== "subagent") return;
       const key = String(event.toolCallId ?? "");
-      const background = this.subagents.isBackground(key);
-      this.subagents.endTool(key, extractToolResultText(event.result));
+      const result = extractSubagentResultInfo(event.result);
+      // 先按工具结果判定是否后台（pi-subagents 默认 asyncByDefault=true，入参常不带 async）
+      const background = this.subagents.endTool(key, result.text, result.isAsync);
       // 异步委派保持「后台跑」直到完成通知；同步的两边都立刻定格
       this.tracker.end(key, event.isError !== true, Date.now(), background);
-      this.tracker.attachOutput(key, extractToolResultText(event.result));
+      this.tracker.attachOutput(key, result.text);
       return;
     }
     if (event.type === "message_end") {
@@ -519,10 +589,12 @@ export class ReplyCard implements ReplyCardSink {
     await this.start();
   }
 
-  /** 把暂停卡翻成「已选择」：否则它会永远停在「等你选择」 */
+  /** 把暂停卡翻成「已选择 / 续见下方回复」：否则它会永远停在「等你选择」 */
   private async markAnswered() {
+    const answeredNote = "已作答，续见下方回复";
+    this.note = answeredNote;
     if (this.cardkit) {
-      await this.cardkit.updateFinal("answered", this.note);
+      await this.cardkit.updateFinal("answered", answeredNote);
       return;
     }
     if (!this.segmentMessageId) return;
@@ -533,7 +605,7 @@ export class ReplyCard implements ReplyCardSink {
           key: this.key,
           runId: this.runId,
           status: "answered",
-          note: this.note,
+          note: answeredNote,
           body: sanitizeBody(this.body),
           title: this.title,
         }),

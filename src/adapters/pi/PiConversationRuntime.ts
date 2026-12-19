@@ -35,6 +35,9 @@ import {
 } from "../../feishu/ask.ts";
 import { ensureWorkspaceExists, resolveWorkspacePath } from "../../feishu/workspace.ts";
 import { createFeishuUiContext } from "./feishu-ui-context.ts";
+import { renderSubagentBanner, type SubagentStatusView } from "../../feishu/subagent-status.ts";
+import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
+import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
 import {
   formatApprovalOutcome,
   formatSubmitOutcome,
@@ -162,6 +165,14 @@ export class PiConversationRuntime implements ConversationRuntime {
   private externalCardOpener?: ExternalCardOpener;
   /** 外部唤醒轮的轮次追踪与卡片驱动（纯逻辑，可单测；开卡动作走上面注入的能力） */
   private readonly externalCards = new ExternalCardController(() => this.externalCardOpener, { log: debugLog });
+  /** 会话级 pi-subagents 状态监视器与「后台子任务」状态卡控制器 */
+  private readonly subagentMonitors = new Map<string, SubagentStatusMonitor>();
+  private readonly subagentCards = new Map<string, SubagentStatusCardController>();
+  private readonly sessionBuses = new Map<string, { clear?: () => void }>();
+  private subagentCardOps?: {
+    openCard: (key: string, card: object) => Promise<string | undefined>;
+    updateCard: (messageId: string, card: object) => Promise<void>;
+  };
 
   /** 由适配器注入卡片发送器（飞书连接就绪后调用） */
   setAskSender(sender: (key: string, card: object) => Promise<string | undefined>) {
@@ -198,6 +209,67 @@ export class PiConversationRuntime implements ConversationRuntime {
   /** 由适配器注入「外部唤醒轮」的开卡能力：异步子 agent 跑完后把结果推成一张流式卡片 */
   setExternalCardOpener(opener: ExternalCardOpener) {
     this.externalCardOpener = opener;
+  }
+
+  /** 由适配器注入「后台子任务」状态卡的发送/更新能力（飞书连接就绪后调用） */
+  setSubagentStatusCardOps(ops: {
+    openCard: (key: string, card: object) => Promise<string | undefined>;
+    updateCard: (messageId: string, card: object) => Promise<void>;
+  }) {
+    this.subagentCardOps = ops;
+  }
+
+  private onSubagentView(key: string, view: SubagentStatusView) {
+    this.subagentCards.get(key)?.setView(view);
+  }
+
+  private ensureSubagentCard(key: string): SubagentStatusCardController | undefined {
+    if (!this.subagentCardOps) return undefined;
+    let controller = this.subagentCards.get(key);
+    if (!controller) {
+      const ops = this.subagentCardOps;
+      controller = new SubagentStatusCardController({
+        openCard: (card) => ops.openCard(key, card),
+        updateCard: (messageId, card) => ops.updateCard(messageId, card),
+        isEnabled: () => loadConfig()?.subagentStatusCard !== "off",
+        log: debugLog,
+      });
+      this.subagentCards.set(key, controller);
+    }
+    return controller;
+  }
+
+  private afterSubagentTurn(key: string) {
+    if (!this.subagentCardOps) return;
+    const view = this.subagentMonitors.get(key)?.getView()
+      ?? { active: [], activeCount: 0, totalRuns: 0, hasFailure: false };
+    if (view.activeCount === 0 && !this.subagentCards.has(key)) return;
+    this.ensureSubagentCard(key)?.afterTurn(view);
+  }
+
+  /** 集中清理某会话的 session / eventBus / monitor / 状态卡控制器 */
+  private disposeSubagentSession(key: string) {
+    this.subagentMonitors.get(key)?.dispose();
+    this.subagentMonitors.delete(key);
+    this.subagentCards.get(key)?.dispose();
+    this.subagentCards.delete(key);
+    const bus = this.sessionBuses.get(key);
+    this.sessionBuses.delete(key);
+    try {
+      bus?.clear?.();
+    } catch {}
+  }
+
+  private async disposeSessionAsync(key: string) {
+    const cached = this.sessions.get(key);
+    if (cached) {
+      try {
+        (await cached).dispose();
+      } catch {}
+    }
+    this.sessions.delete(key);
+    this.disposeSubagentSession(key);
+    this.sessionFileStats.delete(key);
   }
 
   constructor(
@@ -255,6 +327,7 @@ export class PiConversationRuntime implements ConversationRuntime {
     const interrupt = this.isInterruptDelivery();
     if (interrupt) void this.interruptActiveRun(key);
     const runTurn = async () => {
+      try {
       debugLog("feishu.prompt.start", { key, textLength: userText.length, imageCount: images.length });
       // 斜杠命令透传留痕：桥接自身不认的命令（如 /kb 查、/req 新）连同 `/` 原样交给模型，
       // 不交给 Pi 的扩展命令机制（见 runPromptWithTimeouts 里的 expandPromptTemplates: false）；
@@ -266,6 +339,15 @@ export class PiConversationRuntime implements ConversationRuntime {
       const session = await this.ensureSessionFresh(key);
       const run: ActiveRun = { session, runId: status?.runId, stopped: false, status, onDelta, askHistory: [] };
       this.activeRuns.set(key, run);
+      // 新一轮开始：冻结上一轮留下的「后台子任务」状态卡，避免与当前回复卡同时写同一个子任务
+      this.subagentCards.get(key)?.beforeTurn();
+      if (status && "setSubagentStatusSource" in status && typeof (status as any).setSubagentStatusSource === "function") {
+        (status as any).setSubagentStatusSource(() => {
+          const monitor = this.subagentMonitors.get(key);
+          if (!monitor) return "";
+          return renderSubagentBanner(monitor.getView().active);
+        });
+      }
       this.bridge?.beginFeishuInput(session.sessionId);
       this.enterFeishuTurn(key);
       /**
@@ -327,6 +409,9 @@ export class PiConversationRuntime implements ConversationRuntime {
       await onReply(answer || "No response.");
       // onReply（ReplyCard.completeWithAnswer）已切到 done；此处仅兜底
       await status?.finish("done");
+      } finally {
+        this.afterSubagentTurn(key);
+      }
     };
     // 两种模式都排队：interrupt 已经同步发起了中断，上一轮会很快收敛，所以「排队」不会真的等很久
     const next = this.previousTurn(key).then(runTurn).catch(async (error) => {
@@ -549,12 +634,7 @@ export class PiConversationRuntime implements ConversationRuntime {
   async newConversation(key: string, onReply: (text: string) => Promise<void>) {
     const previous = this.previousTurn(key);
     const next = previous.then(async () => {
-      const cached = this.sessions.get(key);
-      if (cached) {
-        try { (await cached).dispose(); } catch {}
-      }
-      this.sessions.delete(key);
-      this.sessionFileStats.delete(key);
+      await this.disposeSessionAsync(key);
       delete this.state.sessions[key];
       writeJson(STATE_PATH, this.state);
       await onReply("已创建新会话。旧会话历史已保留，下一条消息会从新上下文开始。");
@@ -652,13 +732,7 @@ export class PiConversationRuntime implements ConversationRuntime {
         return;
       }
 
-      const cached = this.sessions.get(key);
-      if (cached) {
-        try { (await cached).dispose(); } catch {}
-      }
-
-      this.sessions.delete(key);
-      this.sessionFileStats.delete(key);
+      await this.disposeSessionAsync(key);
       this.state.sessions[key] = sessionPath;
       this.state.workspaces![key] = sessionInfo.cwd || this.cwd;
       writeJson(STATE_PATH, this.state);
@@ -689,12 +763,7 @@ export class PiConversationRuntime implements ConversationRuntime {
       this.state.models![key] = { provider, id: modelId, thinkingLevel: existing?.thinkingLevel };
       writeJson(STATE_PATH, this.state);
 
-      const cached = this.sessions.get(key);
-      if (cached) {
-        try { (await cached).dispose(); } catch {}
-      }
-      this.sessions.delete(key);
-      this.sessionFileStats.delete(key);
+      await this.disposeSessionAsync(key);
       await onReply(`已切换到 ${provider}/${modelId}。当前飞书会话后续都会使用这个模型。`);
     }).catch(async (error) => {
       await onReply(`Pi error: ${error instanceof Error ? error.message : String(error)}`);
@@ -759,12 +828,7 @@ export class PiConversationRuntime implements ConversationRuntime {
     const previous = this.previousTurn(key);
     const next = previous.then(async () => {
       const workspace = resolveWorkspacePath(workspaceInput);
-      const cached = this.sessions.get(key);
-      if (cached) {
-        try { (await cached).dispose(); } catch {}
-      }
-      this.sessions.delete(key);
-      this.sessionFileStats.delete(key);
+      await this.disposeSessionAsync(key);
       delete this.state.sessions[key];
       this.state.workspaces![key] = workspace;
       writeJson(STATE_PATH, this.state);
@@ -848,6 +912,13 @@ export class PiConversationRuntime implements ConversationRuntime {
     for (const session of this.sessions.values()) {
       void session.then((s) => s.dispose()).catch(() => undefined);
     }
+    const keys = new Set([
+      ...this.sessions.keys(),
+      ...this.subagentMonitors.keys(),
+      ...this.subagentCards.keys(),
+      ...this.sessionBuses.keys(),
+    ]);
+    for (const key of keys) this.disposeSubagentSession(key);
     this.sessions.clear();
     this.sessionFileStats.clear();
     this.queues.clear();
@@ -893,11 +964,7 @@ export class PiConversationRuntime implements ConversationRuntime {
             recordedSize: recorded?.size,
             currentSize: currentStat.size,
           });
-          try {
-            const oldSession = await cachedPromise;
-            oldSession.dispose();
-          } catch {}
-          this.sessions.delete(key);
+          await this.disposeSessionAsync(key);
           const refreshed = this.createSession(key);
           this.sessions.set(key, refreshed);
           return refreshed;
@@ -1412,9 +1479,24 @@ export class PiConversationRuntime implements ConversationRuntime {
       ? SessionManager.open(existingFile, undefined, workspaceCwd)
       : SessionManager.create(workspaceCwd);
 
+    // 每个飞书会话一个 eventBus：与同 loader 内的 pi-subagents 共用（会话间隔离）
+    const createBus = (PiSdk as unknown as { createEventBus?: () => { clear?: () => void } }).createEventBus;
+    const eventBus = typeof createBus === "function" ? createBus() : undefined;
+    this.subagentMonitors.get(key)?.dispose();
+    const monitor = new SubagentStatusMonitor({
+      key,
+      bus: eventBus as any,
+      onView: (view) => this.onSubagentView(key, view),
+      log: debugLog,
+    });
+    this.subagentMonitors.set(key, monitor);
+    if (eventBus) this.sessionBuses.set(key, eventBus as { clear?: () => void });
+    let session!: AgentSession;
+    try {
     const loader = new DefaultResourceLoader({
       cwd: workspaceCwd,
       agentDir: getAgentDir(),
+      ...(eventBus ? { eventBus: eventBus as any } : {}),
       systemPromptOverride: (base) =>
         base?.trim()
           ? `${base}\n\n${FEISHU_SYSTEM_PROMPT_APPEND}`
@@ -1430,7 +1512,7 @@ export class PiConversationRuntime implements ConversationRuntime {
       else process.env[CHILD_SESSION_ENV] = previousChildEnv;
     }
 
-    const { session } = await createAgentSession({
+    const created = await createAgentSession({
       cwd: workspaceCwd,
       agentDir: getAgentDir(),
       ...modelRuntime.sessionOptions,
@@ -1444,6 +1526,7 @@ export class PiConversationRuntime implements ConversationRuntime {
         this.buildStageNotifyTool(key),
       ],
     } as any);
+    session = created.session;
 
     // 诊断日志：确认自定义工具确实注入到了这个会话。
     // 用于定位「插话 / resume 之后工具从工具表消失」到底是桥接没注入，还是 pi 侧在中断轮次后不再暴露。
@@ -1460,9 +1543,18 @@ export class PiConversationRuntime implements ConversationRuntime {
         sessionKey: key,
         askUser: (askKey, questions) => this.askUser(askKey, questions),
         pushUiNotify: (text) => this.pushUiNotify(text),
+        onWidget: (widgetKey, content) => monitor.handleWidget(widgetKey, content),
       }),
       mode: "rpc",
     });
+    } catch (error) {
+      monitor.dispose();
+      this.subagentMonitors.delete(key);
+      const bus = this.sessionBuses.get(key);
+      this.sessionBuses.delete(key);
+      try { bus?.clear?.(); } catch {}
+      throw error;
+    }
     this.bridge?.attachSession(key, session.sessionId);
     // 会话级长期订阅：保证 text_delta 在 prompt 期间一定能收到
     session.subscribe((event: any) => {

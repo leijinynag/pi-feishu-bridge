@@ -29,6 +29,8 @@ const TASK_CHARS = 18;
 export class SubagentBanner {
   private readonly runs = new Map<string, SubagentRun>();
   private readonly maxChars: number;
+  /** `subagent_wait` 等工具的实时进度行（来自 tool_execution_update.partialResult） */
+  private progressLine?: string;
   /** 后台委派真正跑完时回调（key = 登记时的工具调用 id），用于让清单同步定格 */
   private readonly onSettled?: (key: string, agent: string) => void;
 
@@ -92,23 +94,51 @@ export class SubagentBanner {
    * 工具调用结束。
    * - 前台：就是跑完了，立刻移除
    * - 后台：工具只是把任务丢出去，agent 还在跑，必须留着等完成通知
+   *
+   * `asyncFromResult` 来自 tool_execution_end 的 result（details.asyncId / 文本 Async/Detached）：
+   * pi-subagents 默认 asyncByDefault=true，入参常常不写 async，必须用结果才能正确判后台。
+   * 返回该工具调用下是否仍有后台任务（供 tracker 定格）。
    */
-  endTool(toolCallId: string, resultText?: string): void {
+  endTool(toolCallId: string, resultText?: string, asyncFromResult?: boolean): boolean {
     const own = this.runs.get(toolCallId);
     if (own) {
+      if (asyncFromResult === true) own.background = true;
       if (!own.background) {
         this.runs.delete(toolCallId);
-        return;
+        return false;
       }
       const runId = readRunId(resultText);
       if (runId) own.runId = runId;
-      return;
+      return true;
     }
     // 并行：同一个工具调用下挂了多个 key
+    let anyBackground = false;
     for (const [key, run] of this.runs) {
       if (!key.startsWith(`${toolCallId}#`)) continue;
-      if (!run.background) this.runs.delete(key);
+      if (asyncFromResult === true) run.background = true;
+      if (!run.background) {
+        this.runs.delete(key);
+        continue;
+      }
+      const runId = readRunId(resultText);
+      if (runId) run.runId = runId;
+      anyBackground = true;
     }
+    return anyBackground;
+  }
+
+  /** 更新/清除等待工具的实时进度行（例如 Waiting 2m47s… · reviewer: bash） */
+  setToolProgress(text?: string): void {
+    const compact = text?.replace(/\s+/g, " ").trim();
+    if (!compact) {
+      this.progressLine = undefined;
+      return;
+    }
+    this.progressLine = compact.length <= 120 ? compact : `${compact.slice(0, 119)}…`;
+  }
+
+  get progress(): string | undefined {
+    return this.progressLine;
   }
 
   /**
@@ -142,8 +172,16 @@ export class SubagentBanner {
     this.runs.clear();
   }
 
-  /** 渲染成一行；没人跑时返回空串（卡片上就是空白元件，不占视觉） */
+  /** 渲染成一行；没人跑且没有等待进度时返回空串（卡片上就是空白元件，不占视觉） */
   render(now = Date.now()): string {
+    const base = this.renderRuns(now);
+    const progress = this.progressLine ? `⏳ ${this.progressLine}` : "";
+    if (!base) return progress ? this.clamp(progress) : "";
+    if (!progress) return this.clamp(base);
+    return this.clamp(`${base}\n${progress}`);
+  }
+
+  private renderRuns(now: number): string {
     if (this.runs.size === 0) return "";
     const runs = [...this.runs.values()].sort((a, b) => a.startedAt - b.startedAt);
     const listed = runs.slice(0, MAX_LISTED).map((run) => {
@@ -151,7 +189,10 @@ export class SubagentBanner {
       return `${run.agent}${task} ${formatElapsed(now - run.startedAt)}`;
     });
     const more = runs.length > listed.length ? ` 等 ${runs.length} 个` : "";
-    const text = `🤖 正在跑 ${runs.length} 个：${listed.join(" · ")}${more}`;
+    return `🤖 正在跑 ${runs.length} 个：${listed.join(" · ")}${more}`;
+  }
+
+  private clamp(text: string): string {
     return text.length <= this.maxChars ? text : `${text.slice(0, this.maxChars - 1)}…`;
   }
 }

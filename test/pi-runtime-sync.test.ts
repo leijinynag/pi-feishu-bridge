@@ -83,3 +83,37 @@ test("pi runtime: ensures session file stats are tracked and hot-reloaded on ext
     rmSync(homeDir, { recursive: true, force: true });
   }
 });
+
+test("停止按钮的回调和定格卡共用一份慢调用详情：只保留中断的长命令，全部快时不留空面板", async t => {
+  const { createCardActionHandler } = await import("../src/feishu/card-actions.ts");
+  const { ReplyCard, STOP_ACTION } = await import("../src/feishu/reply-card.ts");
+  const key = "p2p:stop";
+  const runtime = new PiConversationRuntime(process.env.FEISHU_DATA_DIR!);
+  const handle = createCardActionHandler(runtime, () => undefined);
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  for (const slow of [true, false]) {
+    let aborted = false;
+    const status = new ReplyCard(key, "msg", {
+      replyCard: async () => "m1", updateCard: async () => {},
+    }, { enabled: false });
+    await status.start();
+    (runtime as any).activeRuns.set(key, { status, runId: status.runId, session: { abort: async () => { aborted = true; } } });
+    const begin = (id: string) => status.updateFromEvent({
+      type: "tool_execution_start", toolName: "bash", toolCallId: id, args: { command: id },
+    });
+    begin("first-command");
+    t.mock.timers.tick(slow ? 13000 : 200);
+    begin("second-command");
+    const result: any = await handle({ value: { action: STOP_ACTION, key, runId: status.runId }, messageId: "m1" } as any);
+    assert.equal(aborted, true);
+    assert.equal(result.header.title.content, "已停止");
+    const data = JSON.stringify(result);
+    assert.match(data, /已执行 2 步/);
+    assert.doesNotMatch(data, /second-command|⏳/);
+    if (slow) {
+      assert.match(data, /1 条慢调用.*🔴.*13\.00s.*⛔.*first-command.*入参/);
+    } else {
+      assert.doesNotMatch(data, /first-command|慢调用|collapsible_panel/);
+    }
+  }
+});

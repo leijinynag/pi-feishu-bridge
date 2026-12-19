@@ -1,21 +1,9 @@
 /** 一轮回复的工具清单、子任务横幅和底部指标；由主卡管理分段和收尾。 */
-import type { CardKitStream, CardKitStreamOptions } from "./cardkit-stream.ts";
+import type { CardKitStream } from "./cardkit-stream.ts";
 import type { ReplyCardFinalStatus } from "./card-builder.ts";
-import type { resolveStreamOptions } from "./reply-card-options.ts";
 import { debugLog } from "./debug.ts";
 import { SubagentBanner } from "./subagent-banner.ts";
-import {
-  OVERSIZE_PROGRESS_BYTES, ProgressTracker, progressNeedsElement, trimProgressToBytes,
-} from "./progress-note.ts";
-
-/** 按行裁剪可能留下半个命令代码块。以 formatProgressLine 的步骤头为界，整步保留。 */
-function fitStepPreview(text: string): string {
-  const clipped = trimProgressToBytes(text, OVERSIZE_PROGRESS_BYTES);
-  if (clipped === text) return text;
-  const start = clipped.search(/^(?:✅|❌|⛔|⏳|🛰) \*\*/mu);
-  const notice = "… 较早步骤已省略";
-  return start < 0 ? notice : `${notice}\n${clipped.slice(start)}`;
-}
+import { ProgressTracker } from "./progress-note.ts";
 
 /** 上下文用量压成 64.7k 这种短写法 */
 function formatTokens(tokens: number): string {
@@ -74,13 +62,9 @@ function extractMessageText(message: unknown): string {
 }
 
 export class ReplyCardProgress {
-  /** 工具执行过程清单；off 档也建一个但不能渲染，省得到处判空 */
-  private readonly tracker: ProgressTracker;
+  private readonly tracker = new ProgressTracker();
   /** 正在跑的子 agent；横幅只在流式卡上有元件，静态卡不展示 */
-  private readonly subagents = new SubagentBanner(undefined, {
-    // 后台委派真正跑完时才定格清单那一行，否则会提前显示「已完成」
-    onSettled: (key) => this.tracker.settle(key, true),
-  });
+  private readonly subagents = new SubagentBanner();
   /** 收尾后冻结：轮末还会来事件，不能再改清单，否则定格的执行记录会变 */
   private trackerFrozen = false;
   /** 这一轮的起点，用于收尾时的耗时 */
@@ -96,19 +80,14 @@ export class ReplyCardProgress {
   private readonly key: string;
   private readonly runId: string;
 
-  constructor(key: string, runId: string, options: ReturnType<typeof resolveStreamOptions>) {
+  constructor(key: string, runId: string) {
     this.key = key;
     this.runId = runId;
-    this.tracker = new ProgressTracker({
-      mode: options.progressMode,
-      maxLines: options.progressMaxLines,
-      timeoutSeconds: options.progressTimeoutSeconds,
-    });
   }
 
   /** 当前过程清单文本（停止回调里要把同样的内容放回响应卡，否则清单会闪没） */
   get progressText(): string {
-    return this.tracker.render() ?? "";
+    return this.tracker.preview().body;
   }
 
   stepDetails() { return this.tracker.stepDetails(); }
@@ -127,22 +106,8 @@ export class ReplyCardProgress {
     return progressLine ? `${external}\n${progressLine}` : external;
   }
 
-  streamOptions(): CardKitStreamOptions {
-    return {
-      progressEnabled: progressNeedsElement(this.tracker.mode),
-      subagentsEnabled: true,
-      progressCollapsed: this.tracker.mode === "steps" || this.tracker.mode === "smart",
-    };
-  }
-
   bind(cardkit: CardKitStream, isRunning: () => boolean) {
-    // 运行时始终更新同一个折叠清单，避免动态面板只能追加前 12 步。
-    // 仅裁剪展示文本，保留最近的步骤。终态仍用完整记录生成可逐步展开的入参和出参。
-    const steps = this.tracker.mode === "steps";
-    cardkit.setProgressSource(() => ({
-      title: steps ? "查看执行过程" : this.tracker.renderTitle(),
-      body: steps ? fitStepPreview(this.progressText) : this.progressText,
-    }));
+    cardkit.setProgressSource(() => this.tracker.preview());
     // 停止、暂停等选择、正常收尾均不能把旧「执行中」定格在主卡上。
     cardkit.setSubagentsSource(() => isRunning() ? this.renderSubagentBanner() : "");
   }
@@ -163,12 +128,13 @@ export class ReplyCardProgress {
       result?: unknown;
       partialResult?: unknown;
       isError?: boolean;
+      durationMs?: number;
       message?: unknown;
     };
-    // 子 agent 横幅与底部指标都不看 progressMode：它们是另一条通道
+    // 人数、最近活动和底部指标与慢调用筛选相互独立。
     this.trackSubagents(ev);
     this.captureMetrics(ev);
-    if (this.trackerFrozen || this.tracker.mode === "off") return;
+    if (this.trackerFrozen) return;
     const e = ev;
     if (e.type === "tool_execution_start") {
       this.tracker.start(String(e.toolCallId ?? ""), String(e.toolName ?? "tool"), e.args);
@@ -182,11 +148,9 @@ export class ReplyCardProgress {
       return;
     }
     if (e.type === "tool_execution_end") {
-      // subagent 的清单定格在 trackSubagents 里做（要区分同步 / 后台）
-      if (String(e.toolName ?? "") !== "subagent") {
-        const id = String(e.toolCallId ?? "");
-        this.tracker.end(id, e.isError !== true);
-        // 出参留给收尾卡的「执行详情」面板；运行中的清单只要一行摘要
+      const id = String(e.toolCallId ?? "");
+      // 只有达到阈值的工具才解包输出，避免大量快调用额外拼接长文本。
+      if (this.tracker.end(id, e.isError !== true, Date.now(), e.durationMs)) {
         this.tracker.attachOutput(id, extractToolResultText(e.result));
       }
       return;
@@ -241,11 +205,8 @@ export class ReplyCardProgress {
       if (event.toolName !== "subagent") return;
       const key = String(event.toolCallId ?? "");
       const result = extractSubagentResultInfo(event.result);
-      // 先按工具结果判定是否后台（pi-subagents 默认 asyncByDefault=true，入参常不带 async）
-      const background = this.subagents.endTool(key, result.text, result.isAsync);
-      // 异步委派保持「后台跑」直到完成通知；同步的两边都立刻定格
-      this.tracker.end(key, event.isError !== true, Date.now(), background);
-      this.tracker.attachOutput(key, result.text);
+      // 委派交给人数横幅，不把等待时长和子任务输出放进慢调用列表。
+      this.subagents.endTool(key, result.text, result.isAsync);
       return;
     }
     if (event.type === "message_end") {

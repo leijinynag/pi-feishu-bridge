@@ -75,7 +75,7 @@ test("卡片建卡即预留 subagents 元件（否则 CardKit 后面 PUT 不上�
     body: "正文",
     key: "k",
     streaming: true,
-    progress: "",
+    progress: "耗时 1.50s",
     subagents: "",
   });
   const ids = card.body.elements

@@ -8,7 +8,6 @@ import {
 } from "../../feishu/config.ts";
 import { gatewayLockPath, readGatewayOwner, type GatewayOwner } from "../../feishu/gateway-lock.ts";
 import { instanceConfigPath, instanceDirForName, isValidInstanceName, listInstances, readInstanceConfig } from "../../feishu/instances.ts";
-import { setRuntimeConfig } from "../../feishu/runtime-config.ts";
 import type { FeishuStatus } from "../../feishu/types.ts";
 import type { FeishuMessageHandler } from "../../feishu/message-handler.ts";
 import type { PiConversationRuntime } from "./PiConversationRuntime.ts";
@@ -47,7 +46,7 @@ export function registerFeishuCommand(pi: ExtensionAPI, host: CommandContext) {
     startDaemon, stopDaemon, restartDaemon, describeInstances,
   } = host.daemon;
   pi.registerCommand("feishu", {
-    description: "Feishu/Lark: setup, start, stop, restart, status, bots, debug, autostart, reset, tools on|off, progress",
+    description: "Feishu/Lark: setup, start, stop, restart, status, bots, debug, autostart, reset, tools on|off",
     handler: async (args, ctx) => {
       host.setUi(ctx.ui);
       const parts = args.trim().split(/\s+/).filter(Boolean);
@@ -389,30 +388,7 @@ export function registerFeishuCommand(pi: ExtensionAPI, host: CommandContext) {
           );
           return;
         }
-        if (cmd === "progress") {
-          const progressCfg = loadConfig();
-          if (!cmdArg) {
-            ctx.ui.notify(
-              `飞书进度展示：${progressCfg?.progressMode ?? "off"}`
-              + `（清单上限 ${progressCfg?.progressMaxLines ?? 50} 行，耗时阈值 ${progressCfg?.progressTimeoutSeconds ?? 30}s）\n`
-              + "用法：/feishu progress steps | smart | action | timeout | off",
-              "info",
-            );
-            return;
-          }
-          // 写进 runtime-overrides 白名单：飞书侧 /config progressMode 也能改同一份
-          const progressSet = setRuntimeConfig("progressMode", cmdArg);
-          if (progressSet.ok === false) {
-            ctx.ui.notify(progressSet.error, "error");
-            return;
-          }
-          ctx.ui.notify(
-            `飞书进度展示已设为 ${progressSet.value}（全局生效，下一轮回复起）`,
-            "info",
-          );
-          return;
-        }
-        ctx.ui.notify("可用命令：/feishu setup | start | stop | restart | status | debug | autostart [on|off|status] | reset | tools on|off | progress <mode>", "info");
+        ctx.ui.notify("可用命令：/feishu setup | start | stop | restart | status | debug | autostart [on|off|status] | reset | tools on|off", "info");
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
       }

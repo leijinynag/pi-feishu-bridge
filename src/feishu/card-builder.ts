@@ -12,47 +12,32 @@ export type ReplyCardStatus = "running" | "paused" | "answered" | "done" | "fail
 export type ReplyCardFinalStatus = "done" | "failed" | "stopped";
 
 export const STOP_ACTION = "pi_feishu_stop_task";
-/** 停止按钮的固定元件 ID：运行中追加的步骤面板要插在它前面 */
+/** 停止按钮的固定元件 ID。 */
 export const STOP_BUTTON_ELEMENT_ID = "stop";
 const MAX_NOTE_CHARS = 96;
 const WAITING_TEXT = "正在回复…";
 const PAUSED_TEXT = "（已暂停，等你在选择题卡片上作答）";
 
-import { byteLength, formatDuration, type ProgressStepDetail } from "./progress-note.ts";
+import { byteLength, renderSlowCalls, slowCallReport, type ProgressStepDetail } from "./progress-note.ts";
+import { clipMultiline, codeBlock, formatProgressLine } from "./progress-format.ts";
 
-/** 收尾卡「执行详情」最多展开几个面板：卡片 JSON 有 30KB 上限，别把自己撑爆 */
-const MAX_STEP_PANELS = 6;
-/** 代码块围栏：直接写在模板字符串里会和反引号冲突 */
-const FENCE = "```";
-/** 单步入参 / 出参在面板里的字符上限（比 ProgressEntry 里的更紧，留余量给其它元件） */
-const PANEL_ARGS_CHARS = 500;
-const PANEL_OUTPUT_CHARS = 600;
+/** 流式建卡、首次按需插入、普通更新和停止回调使用相同的组件 ID 和结构。 */
+export function buildProgressPanel(title?: string, body?: string) {
+  if (!body?.trim()) return undefined;
+  return {
+    tag: "collapsible_panel", element_id: "progress_panel", expanded: false,
+    header: {
+      title: { tag: "plain_text", content: title || "慢调用" },
+      icon_position: "right", icon_expanded_angle: -180,
+    },
+    elements: [{ tag: "markdown", content: body, element_id: "progress" }],
+  };
+}
 
-/**
- * 单步执行详情折叠面板（CardKit 2.0）。
- *
- * 为什么要折叠：一道命令的完整入参 + 出参经常几百字，全铺开会把正文挤没；
- * 折叠后经验上「一眼看到的仍是清单」，想深究再点开，对应 DSH / Orca 那种 tool-call 卡片。
- */
-export function buildStepPanel(
-  step: ProgressStepDetail,
-  now: number = Date.now(),
-  elementId?: string,
-): object {
-  const icon = step.aborted ? "⛔" : step.running ? "⏳" : step.awaiting ? "🛰" : step.ok ? "✅" : "❌";
-  const cost = formatDuration(step.running || step.awaiting ? Math.max(0, now - 0) : step.ms);
-  const summary = clip(step.summary || step.args.split("\n")[0] || "", 60);
-  const title = `${icon} **${step.toolName}**${summary ? `  ${summary}` : ""} · ${step.running || step.awaiting ? "进行中" : formatDuration(step.ms)}`;
-  const elements: object[] = [];
-  const args = clip(step.args.trim(), PANEL_ARGS_CHARS);
-  if (args) elements.push({ tag: "markdown", content: `**入参**\n${FENCE}\n${args}\n${FENCE}` });
-  const output = clip((step.output ?? "").trim(), PANEL_OUTPUT_CHARS);
-  if (output) elements.push({ tag: "markdown", content: `**出参**\n${FENCE}\n${output}\n${FENCE}` });
-  if (elements.length === 0) elements.push({ tag: "markdown", content: "（没有记录到入参 / 出参）" });
+/** 终态用两级折叠：外层是数量，内层按从慢到快的顺序列出耗时、状态和命令。 */
+function collapsed(title: string, elements: object[]) {
   return {
     tag: "collapsible_panel",
-    // 运行中就建出来的面板必须带 element_id，结束后要 PUT 同一个元件换成终态
-    ...(elementId ? { element_id: elementId } : {}),
     expanded: false,
     header: {
       title: { tag: "markdown", content: title },
@@ -68,56 +53,35 @@ export function buildStepPanel(
   };
 }
 
-/** 超长截断（带省略标记，不静默丢字） */
-function clip(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n… 已截断（原 ${text.length} 字）`;
+function buildStepPanel(step: ProgressStepDetail, scale = 1) {
+  const elements: object[] = [];
+  const args = clipMultiline(step.args, Math.floor(500 * scale));
+  const output = clipMultiline(step.output ?? "", Math.floor(600 * scale));
+  if (args) elements.push({ tag: "markdown", content: `**入参**\n${codeBlock(args)}` });
+  if (output) elements.push({ tag: "markdown", content: `**出参**\n${codeBlock(output)}` });
+  if (!elements.length) elements.push({ tag: "markdown", content: "（没有记录到入参 / 出参）" });
+  return collapsed(formatProgressLine(step, step.summary || step.args), elements);
 }
 
-/** 一步在面板里的实际体积（入参 + 出参都按面板上限截断后算，才是真实占位） */
-function panelBytes(step: ProgressStepDetail): number {
-  return (
-    byteLength(clip(step.args.trim(), PANEL_ARGS_CHARS)) +
-    byteLength(clip((step.output ?? "").trim(), PANEL_OUTPUT_CHARS))
-  );
-}
-
-/**
- * 把一步清单导出成折叠面板组。
- *
- * 取舍口径（卡片 30KB 撑不住全部步骤时）：
- * 1) 展示顺序永远是**时间顺序**，不打乱阅读
- * 2) 谁进来：**耗时长**优先（等待久的多半是重点、排查时最想回看的），耗时相同再比**体积大**
- * 3) 落选的只留一行汇总（数量 + 合计耗时），不静默丢
- */
-export function buildStepPanels(steps: ProgressStepDetail[], now: number = Date.now()): object[] {
-  if (steps.length === 0) return [];
-  const kept = steps.length <= MAX_STEP_PANELS
-    ? steps
-    : [...steps]
-        .map((step, index) => ({ step, index, bytes: panelBytes(step) }))
-        .sort((a, b) => b.step.ms - a.step.ms || b.bytes - a.bytes)
-        .slice(0, MAX_STEP_PANELS)
-        // 选完再按原始下标还原时间序
-        .sort((a, b) => a.index - b.index)
-        .map((item) => item.step);
-  const panels = kept.map((step) => buildStepPanel(step, now));
-  const dropped = steps.filter((step) => !kept.includes(step));
-  if (dropped.length > 0) {
-    const droppedMs = dropped.reduce((sum, step) => sum + step.ms, 0);
-    panels.push({
-      tag: "markdown",
-      content: `<font color='grey'>… 另有 ${dropped.length} 步未显示（合计 ${formatDuration(droppedMs)}，卡片体积上限）</font>`,
-    });
+function buildExecutionSummary(all: ProgressStepDetail[], status: ReplyCardStatus, body: string) {
+  const { title, steps } = slowCallReport(all);
+  if (!title) return undefined;
+  const summary = status === "done" ? `✅ ${title}` : title;
+  if (!steps.length) return { tag: "markdown", content: `<font color='grey'>${summary}</font>` };
+  // 飞书按卡片 JSON 的 UTF-8 字节数限制到 30KB。预留标题、指标和边框，不为长输出丢掉排名。
+  const budget = 28_000 - byteLength(JSON.stringify(body));
+  for (const scale of [1, 0.5, 0.25, 0.125]) {
+    const panel = collapsed(`**${summary}**`, steps.map(step => buildStepPanel(step, scale)));
+    if (byteLength(JSON.stringify(panel)) <= budget) return panel;
   }
-  return panels;
+  // 长正文时退回紧凑详情，不重复正文；仍放不下时只保留统计。
+  return buildProgressPanel(summary, renderSlowCalls(steps, budget)) ?? { tag: "markdown", content: summary };
 }
 
 /** CardKit JSON 2.0 停止按钮（直接放在 elements 里，不用 1.0 的 action 模块） */
 export function buildStopButton(key: string, runId?: string) {
   return {
     tag: "button",
-    // 固定 element_id：运行中新增的步骤面板要 insert_before 这个按钮（正文在面板上方）
     element_id: STOP_BUTTON_ELEMENT_ID,
     type: "danger",
     text: { tag: "plain_text", content: "停止" },
@@ -142,22 +106,9 @@ export function buildCardKitCardJson(input: {
   key?: string;
   runId?: string;
   note?: string;
-  /**
-   * 工具执行过程清单（element_id: progress）。
-   * - `undefined` = 不插入该元件（progressMode=off，零开销）
-   * - `""` = 插入空元件（清单还没内容，但后面要 PUT 上去，元件必须先存在）
-   */
+  /** 有慢调用才插入；运行预览、暂停及停止回调都走同一折叠面板。 */
   progress?: string;
-  /**
-   * 折叠面板标题（收起时唯一能看到的一行，通常是「正在执行 bash · npm test」）。
-   * 仅在 progressCollapsed 为 true 时生效。
-   */
   progressTitle?: string;
-  /**
-   * 是否把清单收进折叠面板（默认 true）。
-   * steps / smart 档清单可能很长，必须收起；action / timeout 档本来就一行，展开更直接。
-   */
-  progressCollapsed?: boolean;
   /**
    * 子 agent 横幅（element_id: subagents），放在进度区之前、正文之后的首行。
    * - `undefined` = 不插入该元件（没开流式/没预留）
@@ -166,7 +117,7 @@ export function buildCardKitCardJson(input: {
   subagents?: string;
   /** 覆盖默认标题；续段用「回复（接上条）」交代上下文 */
   title?: string;
-  /** 收尾卡的「执行详情」：每步一个折叠面板（只在终态有意义） */
+  /** 收尾卡需全部步数，只有入榜的慢调用才建详情面板。 */
   steps?: ProgressStepDetail[];
   streaming?: boolean;
   printFrequencyMs?: number;
@@ -177,28 +128,10 @@ export function buildCardKitCardJson(input: {
   const showStop = running || input.status === "paused";
   const body = (input.body || "").trim();
   const note = input.note ? normalizeNote(input.note) : undefined;
-  // 清单元件必须排在正文之前：CardKit 只支持按 element_id 更新，元件不存在就 PUT 不上去
-  const progressMarkdown = input.progress === undefined
-    ? undefined
-    : { tag: "markdown", content: input.progress.trim() || " ", element_id: "progress" };
-  // 清单默认收进折叠面板：50 行清单直接铺开会把对话淹没。
-  // 内层 markdown 仍叫 progress，所以推送内容的 PUT 路径不受影响。
-  const progressElement = progressMarkdown === undefined
-    ? undefined
-    : input.progressCollapsed === false
-      ? progressMarkdown
-      : {
-          tag: "collapsible_panel",
-          element_id: "progress_panel",
-          // 默认收起；用户自己展开过就保持，不强制改回去
-          expanded: false,
-          header: {
-            title: { tag: "plain_text", content: input.progressTitle || "执行过程" },
-            icon_position: "right",
-            icon_expanded_angle: -180,
-          },
-          elements: [progressMarkdown],
-        };
+  // 只要有结构化步骤，就以它们为准。全部很快时也不能退回上一次流式预览。
+  const progressElement = input.steps !== undefined
+    ? buildExecutionSummary(input.steps, input.status, body)
+    : buildProgressPanel(input.progressTitle, input.progress);
   const elements: object[] = [];
   // 子 agent 横幅：必须在建卡时就留位，CardKit 只能按 element_id 更新已存在的元件
   const subagentElement = input.subagents === undefined
@@ -221,28 +154,7 @@ export function buildCardKitCardJson(input: {
     }
   } else if (input.status === "done") {
     if (subagentElement) elements.push(subagentElement);
-    // 有执行详情面板时不再叠一份清单：内容重复，还挤占 30KB 体积
-    const stepPanels = buildStepPanels(input.steps ?? []);
-    if (stepPanels.length > 0) {
-      // 外层「执行过程」默认收起：50 步铺开就是一面墙；点开后再逐步看入参 / 出参
-      elements.push({
-        tag: "collapsible_panel",
-        expanded: false,
-        header: {
-          title: { tag: "markdown", content: `**执行过程（共 ${input.steps!.length} 步）**` },
-          vertical_align: "center",
-          icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
-          icon_position: "right",
-          icon_expanded_angle: -180,
-        },
-        border: { color: "grey", corner_radius: "5px" },
-        vertical_spacing: "6px",
-        padding: "6px 8px 6px 8px",
-        elements: stepPanels,
-      });
-    } else if (progressElement) {
-      elements.push(progressElement);
-    }
+    if (progressElement) elements.push(progressElement);
     elements.push({
       tag: "markdown",
       content: body || " ",
@@ -338,17 +250,6 @@ export function buildReplyCard(input: {
       tag: "div",
       text: { tag: "lark_md", content: body || " " },
     });
-    for (const step of (input.steps ?? []).slice(0, 5)) {
-      const args = clip(step.args.trim(), 400);
-      if (!args) continue;
-      elements.push({
-        tag: "div",
-        text: {
-          tag: "lark_md",
-          content: `${step.ok ? "✅" : "❌"} **${step.toolName}** · ${formatDuration(step.ms)}\n${FENCE}\n${args}\n${FENCE}`,
-        },
-      });
-    }
     if (note) {
       elements.push({
         tag: "div",
@@ -375,6 +276,15 @@ export function buildReplyCard(input: {
         text: { tag: "lark_md", content: " " },
       });
     }
+  }
+
+  // 普通 interactive 卡不支持折叠，使用与运行预览相同的紧凑文本，不再展示最快的几步凑数。
+  if (!showStop && input.steps?.length) {
+    const report = slowCallReport(input.steps);
+    const prefix = input.status === "done" ? "✅ " : "";
+    const detail = renderSlowCalls(report.steps, 28_000 - byteLength(JSON.stringify(body)));
+    const text = [prefix + report.title, detail].filter(Boolean).join("\n");
+    elements.push({ tag: "div", text: { tag: "lark_md", content: text } });
   }
 
   return {

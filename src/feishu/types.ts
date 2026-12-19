@@ -96,16 +96,6 @@ export type FeishuConfig = {
   streamPrintStep?: number;
   /** 运行中主卡合并推送间隔（毫秒，默认且最短 30 秒） */
   streamPushIntervalMs?: number;
-  /**
-   * 工具执行过程展示档位（默认 off）。
-   * off 不展示；steps 累积清单；smart 精简清单（只留长命令）；action 只显示当前工具；timeout 超阈值才提示。
-   * 修改方式：飞书 `/config progressMode <值>` 或 Pi `/feishu progress <值>`。
-   */
-  progressMode?: "off" | "steps" | "smart" | "action" | "timeout";
-  /** 清单最多保留多少行，超出折叠（默认 50） */
-  progressMaxLines?: number;
-  /** 超过该秒数才显示耗时（默认 30） */
-  progressTimeoutSeconds?: number;
   /** @deprecated 兼容旧配置 */
   streamFlushMs?: number;
   streamMinChars?: number;

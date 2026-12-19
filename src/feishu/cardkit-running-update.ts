@@ -26,7 +26,7 @@ function serialize(input: RunningSnapshot): string | undefined {
     const preview = render({
       ...input,
       body: tail(input.body, limit),
-      progress: tail(input.progress, limit / 2),
+      // 慢调用已在源头按完整步骤限到 8KB，不能像正文那样截尾丢掉最慢的一条。
       subagents: tail(input.subagents, limit),
     });
     if (byteLength(preview) < MAX_BYTES) return preview;

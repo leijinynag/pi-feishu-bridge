@@ -365,7 +365,8 @@ export function createCardActionHandler(
         key: stopTask.key,
         runId: stopTask.runId,
         streaming: false,
-        progress: "progress" in result ? result.progress : undefined,
+        steps: result.status === "stopped" ? result.steps : undefined,
+        progress: result.status === "stopped" ? result.progress : undefined,
       });
     }
 

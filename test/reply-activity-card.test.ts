@@ -10,7 +10,7 @@ import { getRuntimeSource, setRuntimeSource } from "../src/feishu/config.ts";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-async function open(t: TestContext, progressMode: "steps" | "off" = "steps") {
+async function open(t: TestContext) {
   const previous = getRuntimeSource();
   const configPath = join(process.env.FEISHU_DATA_DIR!, "activity-test.json");
   writeFileSync(configPath, JSON.stringify({ appId: "test", appSecret: "fake" }));
@@ -28,16 +28,16 @@ async function open(t: TestContext, progressMode: "steps" | "off" = "steps") {
   });
   const card = new ReplyCard("group:demo", "incoming", {
     replyCard: async () => "static", updateCard: async () => {},
-  }, { enabled: true, progressMode, pushIntervalMs: 60000 });
+  }, { enabled: true, pushIntervalMs: 60000 });
   const activity = new ReplyActivity();
   const stream = () => (card as any).cardkit;
   await card.start();
   await stream().startImmediately();
   t.after(async () => { await card.finish("stopped"); });
   card.setSubagentStatusSource(() => activity.render());
-  function step(i: number, command: string) {
+  function step(i: number, command: string, durationMs = 200) {
     for (const type of ["tool_execution_start", "tool_execution_end"]) {
-      const ev = { type, toolName: "bash", toolCallId: `tool-${i}`, args: { command }, result: { content: `result-${i}` } };
+      const ev = { type, durationMs, toolName: "bash", toolCallId: `tool-${i}`, args: { command }, result: { content: `result-${i}` } };
       activity.observe(ev, false);
       card.updateFromEvent(ev);
     }
@@ -51,49 +51,57 @@ async function open(t: TestContext, progressMode: "steps" | "off" = "steps") {
 test("流式主卡仅一个默认折叠面板，顶部状态在第 12 → 58 步继续更新，正文和停止按钮仍可见", async t => {
   const h = await open(t);
   const elements = h.created().body.elements;
-  assert.deepEqual(elements.map((e: any) => e.element_id), ["subagents", "progress_panel", "content", "stop"]);
-  assert.equal(elements[1].tag, "collapsible_panel");
-  assert.equal(elements[1].expanded, false);
-  assert.equal(elements[1].header.title.content, "查看执行过程");
-  assert.equal(elements[1].elements[0].element_id, "progress");
-  assert.equal(elements[3].tag, "button");
+  assert.deepEqual(elements.map((e: any) => e.element_id), ["subagents", "content", "stop"]);
+  assert.equal(elements[2].tag, "button");
   await h.tick();
   assert.match(h.texts("subagents").at(-1)!, /子代理未派发/);
   for (let i = 1; i <= 58; i++) {
-    h.step(i, `echo ${i}`);
+    h.step(i, `echo ${i}`, i === 12 || i === 58 ? i * 1000 : 200);
     if (i === 12 || i === 58) await h.tick();
   }
   assert.match(h.texts("subagents").at(-2)!, /已执行 12 步/);
   assert.match(h.texts("subagents").at(-1)!, /已执行 58 步/);
-  assert.match(h.texts("progress").at(-1)!, /echo 58/);
-  assert.equal(h.calls.filter(c => c.path.endsWith("/elements") && c.method === "POST").length, 0);
+  assert.match(h.texts("progress").at(-1)!, /echo 58[\s\S]*echo 12/);
+  const posts = h.calls.filter(c => c.path.endsWith("/elements") && c.method === "POST");
+  assert.equal(posts.length, 1);
+  const [panel] = JSON.parse(posts[0].data.elements);
+  assert.equal(panel.element_id, "progress_panel");
+  assert.equal(panel.expanded, false);
+  assert.equal(panel.header.title.content, "已执行 12 步 · 1 条慢调用");
+  assert.equal(panel.elements[0].element_id, "progress");
+  assert.match(panel.elements[0].content, /echo 12/);
+  assert.equal(h.calls.filter(c => c.path.endsWith("/reply")).length, 1);
   await h.card.completeWithAnswer("结论");
   const done = h.final();
   assert.doesNotMatch(JSON.stringify(done), /主会话执行中|子代理未派发/);
   const detail = done.body.elements.find((e: any) => e.tag === "collapsible_panel");
   assert.equal(detail.expanded, false);
-  assert.match(detail.header.title.content, /共 58 步/);
+  assert.match(detail.header.title.content, /已执行 58 步 · 2 条慢调用/);
+  assert.equal(detail.elements.length, 2);
+  assert.doesNotMatch(JSON.stringify(detail), /echo 11|echo 57/);
   assert.match(JSON.stringify(detail), /入参.*出参/);
   assert.ok(Buffer.byteLength(JSON.stringify(done)) < 30 * 1024);
 });
 
-test("折叠步骤超出预算只保留完整步骤，最新命令仍可读，状态栏按真实总数计步", async t => {
+test("折叠步骤超出预算只保留完整步骤，最慢命令仍可读，状态栏按真实总数计步", async t => {
   const h = await open(t);
-  for (let i = 1; i <= 80; i++) h.step(i, `cmd-${i} ${"中文".repeat(120)}\n下一行`);
+  for (let i = 1; i <= 80; i++) h.step(i, `cmd-${i} ${"中文".repeat(120)}\n下一行`, i * 1000);
   await h.tick();
-  const text = h.texts("progress").at(-1)!;
+  const post = h.calls.find(c => c.path.endsWith("/elements") && c.method === "POST")!;
+  const [panel] = JSON.parse(post.data.elements);
+  const text = panel.elements[0].content;
   assert.ok(Buffer.byteLength(text) <= OVERSIZE_PROGRESS_BYTES);
-  assert.match(text, /未展示|省略/);
-  assert.match(text, /cmd-80/);
-  assert.match(text.split("\n")[1], /✅ \*\*bash\*\*/);
+  assert.match(panel.header.title.content, /80 条慢调用.*6 条/);
+  assert.deepEqual(text.match(/cmd-\d+/g), [80, 79, 78, 77, 76, 75].map(i => `cmd-${i}`));
+  assert.match(text, /✅ \*\*bash\*\*/);
   assert.equal((text.match(/^```$/gm) ?? []).length % 2, 0);
   assert.match(h.texts("subagents").at(-1)!, /已执行 80 步/);
   await h.card.finish("stopped");
   assert.doesNotMatch(JSON.stringify(h.final()), /主会话执行中/);
 });
 
-test("不展示执行过程也能看人数；暂停时不定格运行中，续段继续显示，出错终态清除", async t => {
-  const h = await open(t, "off");
+test("全是快调用也能看人数；暂停时不定格运行中，续段继续显示，出错终态清除", async t => {
+  const h = await open(t);
   h.step(1, "不应公开");
   h.activity.setAgents(describeSubagentStatus({ active: [{ id: "a", agent: "角色甲", state: "running" }],
     activeCount: 1, totalRuns: 1, hasFailure: false }, { phase: "active" }));
@@ -107,12 +115,12 @@ test("不展示执行过程也能看人数；暂停时不定格运行中，续�
   await h.ready();
   assert.match(h.created().body.elements[0].content, /1 个运行中/);
   await h.card.finish("failed", "出错了");
-  assert.doesNotMatch(JSON.stringify(h.final()), /主会话执行中|1 个运行中/);
+  assert.doesNotMatch(JSON.stringify(h.final()), /主会话执行中|1 个运行中|progress_panel|collapsible_panel|不应公开/);
 });
 
 function channelDeps() {
   let seq = 0;
-  return { enabled: true, collapsed: false, baseUrl: () => "https://example.invalid", cardId: () => "fake",
+  return { enabled: true, baseUrl: () => "https://example.invalid", cardId: () => "fake",
     nextSequence: () => ++seq, getToken: async () => "fake" };
 }
 
@@ -127,6 +135,7 @@ test("HTTP 200 业务拒绝不能记成成功；限速重试后相同状态不�
   const banner = new ElementTextChannel(channelDeps(), "subagents");
   banner.setSource(() => "1 个运行中");
   const list = new ProgressChannel(channelDeps());
+  list.markCreated({ title: "", body: "旧记录" });
   list.setSource(() => ({ title: "", body: "执行记录" }));
   for (const channel of [banner, list]) {
     await channel.tick();
@@ -160,4 +169,43 @@ test("慢请求期间不并发重播；收尾等在途请求后清掉横幅", as
   await Promise.all([first, second, closing]);
   await channel.flush();
   assert.deepEqual(contents, ["等待中", " "]);
+});
+
+test("插入慢调用面板业务拒绝后再试；重复 ID 只更新原组件，失败重试不多插一张", async t => {
+  const calls: { method: string; body: any }[] = [];
+  const replies = [99991400, 300301, 0, 0, 99991400, 0];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push({ method: init.method!, body: JSON.parse(String(init.body)) });
+    return Response.json({ code: replies.shift() });
+  });
+  const channel = new ProgressChannel(channelDeps());
+  const snap = { title: "1 条慢调用", body: "更新前" };
+  channel.setSource(() => snap);
+  assert.equal(await channel.tick(), "failed");
+  snap.body = "更新后";
+  assert.equal(await channel.tick(), "ok");
+  assert.equal(await channel.tick(), "ok");
+  assert.deepEqual(calls.map(c => c.method), ["POST", "POST", "PUT", "PATCH"]);
+  assert.equal(calls[2].body.content, "更新后");
+  snap.body = "";
+  assert.equal(await channel.tick(), "failed");
+  assert.equal(await channel.tick(), "ok");
+  assert.equal(await channel.tick(), "ok");
+  assert.deepEqual(calls.slice(4).map(c => c.method), ["DELETE", "DELETE"]);
+  assert.deepEqual(calls.map(c => c.body.sequence), [1, 2, 3, 4, 5, 6]);
+  assert.equal(new Set(calls.map(c => c.body.uuid)).size, 6);
+});
+
+test("首次插入时服务器已经关流，通知现有的重开流程，不能提前确认面板已出现", async t => {
+  const methods: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    methods.push(init.method!);
+    return Response.json({ code: methods.length === 1 ? 200510 : 0 });
+  });
+  const channel = new ProgressChannel(channelDeps());
+  channel.setSource(() => ({ title: "1 条慢调用", body: "first" }));
+  assert.equal(await channel.tick(), "expired");
+  channel.invalidate();
+  assert.equal(await channel.tick(), "ok");
+  assert.deepEqual(methods, ["POST", "POST"]);
 });

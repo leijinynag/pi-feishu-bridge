@@ -67,6 +67,7 @@ export type ReplyCardSink = {
   readonly bodyText: string;
   /** 当前工具执行过程清单（停止回调要把同样的内容放回响应卡，否则清单会被刷没） */
   readonly progressText: string;
+  readonly progressSteps?: ReturnType<ReplyCardProgress["stepDetails"]>;
   /** 是否停在「等用户选择」的暂停态（askUser 出临界区前必须为 false） */
   readonly paused: boolean;
   updateFromEvent(event: unknown): void;
@@ -82,7 +83,7 @@ export type ReplyCardSink = {
   setSubagentStatusSource?(source?: () => string): void;
 };
 
-/** 转发给外部：卡片流式与过程展示的参数都在 reply-card-options.ts 里解析 */
+/** 转发给外部：流式回复的参数在 reply-card-options.ts 里解析 */
 export type { ReplyCardStreamOptions } from "./reply-card-options.ts";
 
 type ReplyCardTransport = {
@@ -173,12 +174,16 @@ export class ReplyCard implements ReplyCardSink {
     this.target = typeof target === "string" ? { replyToMessageId: target } : target;
     this.transport = transport;
     this.streamOpts = resolveStreamOptions(streamOptions);
-    this.progress = new ReplyCardProgress(this.key, this.runId, this.streamOpts);
+    this.progress = new ReplyCardProgress(this.key, this.runId);
   }
 
   /** 当前过程清单文本（停止回调里要把同样的内容放回响应卡，否则清单会闪没） */
   get progressText(): string {
     return this.progress.progressText;
+  }
+
+  get progressSteps() {
+    return this.progress.stepDetails();
   }
 
   get messageId() {
@@ -207,6 +212,7 @@ export class ReplyCard implements ReplyCardSink {
               status: "done",
               body: text,
               title: this.title,
+              steps: this.progress.stepDetails(),
             }),
           );
           this.segmentMessageId = id;
@@ -219,7 +225,7 @@ export class ReplyCard implements ReplyCardSink {
           runId: this.runId,
           title: this.title,
           note: this.note,
-          ...this.progress.streamOptions(),
+          subagentsEnabled: true,
           onOutboundMessageId: (id) => {
             this.segmentMessageId = id;
             this.transport.rememberOutboundMessageId?.(id);

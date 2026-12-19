@@ -235,13 +235,14 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
     await this.cancelPendingAsk(key, "用户点了停止");
     await active.status?.stopImmediately("已停止");
     // 清单在 stopImmediately 里已被标成「已中断」，这里取的是定格后的版本
-    const progress = active.status?.progressText || "";
+    const steps = active.status?.progressSteps;
+    const progress = steps ? undefined : active.status?.progressText;
     try {
       await active.session.abort();
       debugLog("feishu.prompt.abort", { key });
       const message = "已停止";
       await onReply(message);
-      return { status: "stopped", message, body, progress };
+      return { status: "stopped", message, body, steps, progress };
     } catch (error) {
       active.stopped = false;
       debugLog("feishu.prompt.abort_error", { key, error: error instanceof Error ? error.message : String(error) });

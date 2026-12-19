@@ -36,12 +36,14 @@ async function start(t: TestContext, respond: (c: Call) => number | Response | P
     return result instanceof Response ? result : Response.json({ code: result });
   });
   const stream = new CardKitStream("demo", "fake", "feishu", "incoming", async () => { fallback++; }, {
-    conversationKey: "group:chat", runId: "r1", progressEnabled: true, subagentsEnabled: true, ...options,
+    conversationKey: "group:chat", runId: "r1", subagentsEnabled: true, ...options,
   });
   const live = { step: 44 };
   stream.setSubagentsSource(() => `运行 2 人 · 已执行 ${live.step} 步`);
-  stream.setProgressSource(() => ({ title: "查看执行过程", body: `命令 ${live.step}` }));
+  stream.setProgressSource(() => ({ title: "已执行 1 步 · 1 条慢调用", body: "初始命令" }));
   await stream.startImmediately();
+  // 建卡已确认初始预览，模拟首轮刷新时正文和标题都变更，覆盖各个更新通道的关流恢复。
+  stream.setProgressSource(() => ({ title: "1 条慢调用", body: `命令 ${live.step}` }));
   const tick = () => (stream as any).tick() as Promise<void>;
   const cards = () => calls.filter(c => c.path === whole).map(c => JSON.parse(c.data.card.data));
   const count = (path: string) => calls.filter(c => c.path === path).length;
@@ -74,7 +76,7 @@ for (const [element, code] of [[body, 300309], [status, 200850], [progress, 3003
     const replay = h.calls.slice(h.calls.findIndex(opened) + 1);
     assert.deepEqual(replay.map(c => c.path), [body, status, progress, title]);
     assert.deepEqual(replay.slice(0, 3).map(c => c.data.content), ["第一段最新结论", "运行 2 人 · 已执行 120 步", "命令 120"]);
-    assert.equal(JSON.parse(replay[3].data.partial_element).header.title.content, "查看执行过程");
+    assert.equal(JSON.parse(replay[3].data.partial_element).header.title.content, "1 条慢调用");
     const before = h.calls.length;
     await h.tick();
     assert.equal(h.calls.length, before, "确认后的内容不重发");

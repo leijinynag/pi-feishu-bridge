@@ -27,11 +27,12 @@ export type OversizeProgressCardInput = {
   target: SendTarget;
   conversationKey?: string;
   runId?: string;
-  /** 原卡标题，兜底卡会加「· 执行过程」后缀 */
+  /** 原卡标题，兜底卡追加步数与慢调用总数。 */
   title?: string;
   finalStatus: ReplyCardStatus;
   /** 已渲染好的清单全文（会按字节裁剪） */
   progress: string;
+  progressTitle?: string;
   onOutboundMessageId?: (messageId: string) => void;
 };
 
@@ -52,7 +53,7 @@ export async function sendOversizeProgressCard(input: OversizeProgressCardInput)
       key: input.conversationKey ?? "",
       runId: input.runId,
       status: input.finalStatus,
-      title: `${input.title ?? "回复"} · 执行过程`,
+      title: `${input.title ?? "回复"} · ${input.progressTitle || "慢调用"}`,
       body: `${trimmed}\n\n> 正文见上一条（卡片体积超限，未随本条重复发送）`,
     });
 

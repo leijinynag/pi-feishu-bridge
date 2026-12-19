@@ -1,35 +1,16 @@
 /** 工具参数与命令的格式化。保持原始换行用于展开，标题另取短摘要。 */
-export type ProgressEntry = {
-  toolCallId: string;
+export type ProgressStepDetail = {
   toolName: string;
-  /** 单行化后的命令/参数摘要（完整命令，超长才中部省略） */
-  detail: string;
-  startedAt: number;
-  /** 已结束才有值 */
-  endedAt?: number;
-  /** false = 工具报错（含被中断） */
-  ok?: boolean;
-  /** 被用户中断（session.abort 后兜底标记） */
-  aborted?: boolean;
-  /**
-   * 异步委派：工具已返回，但子 agent 还在后台跑。
-   * 这种行不能定格成 ✅，否则用户看到「已完成」其实人还在干活。
-   */
-  awaiting?: boolean;
-  /** 完整入参（保留换行），供收尾卡「执行详情」折叠面板展开查看 */
-  argsFull?: string;
-  /** 工具出参（已截断），同上 */
+  ok: boolean;
+  aborted: boolean;
+  running: boolean;
+  ms: number;
+  summary: string;
+  args: string;
   output?: string;
 };
 
 export const DEFAULT_COMMAND_CHARS = 200;
-/** 超过这个长度的命令改用代码块（行内代码不折行，长命令会被中部省略吃掉参数） */
-const INLINE_COMMAND_CHARS = 60;
-/** 代码块里最多显示几行命令 */
-const STEP_CODE_MAX_LINES = 3;
-export const DEFAULT_REFRESH_SECONDS = 5;
-/** 折叠面板标题里的命令摘要长度（只有一行，不能占满） */
-export const TITLE_DETAIL_CHARS = 30;
 /** 选择题摘要上限：本来就短，40 字足够分辨是哪道题 */
 const STRUCTURED_ARG_CHARS = 40;
 /** 委派摘要上限：要比选择题宽，才放得下「动作 · agent · 任务 · 后台」四段 */
@@ -76,11 +57,22 @@ const PREFERRED_ARG_KEYS = [
 const MAX_ARGS_FULL = 800;
 export const MAX_OUTPUT_FULL = 1200;
 
+/** 群内默认可展开，先遮盖常见凭据再生成标题、裁剪明细。保留命令名、地址和错误原因。 */
+export function maskProgressSecrets(text: string): string {
+  return text
+    .replace(/(\b(?:Basic|Bearer)\s+)[^\s"'`]+/gi, "$1***")
+    .replace(/(\b[\w+.-]{1,32}:\/\/)[^\s/@"']+@/g, "$1***@")
+    .replace(/(\b(?:[\w-]{0,64}[_-])?(?:token|password|passwd|secret|appSecret|clientSecret|apiKey|api_key|accessToken|refreshToken)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;"'&}]+)/gi, "$1***")
+    .replace(/(\s--(?:password|token|api-key|secret)\s+)(?:"[^"\n]*"|'[^'\n]*'|[^\s]+)/gi, "$1***")
+    .replace(/\b(?:sk-|ghp_|gho_|ghs_|xox[baprs]-|AIza)[A-Za-z0-9_-]{6,}/g, "***");
+}
+
 /** 多行裁剪：保留换行，超长在尾部标出省略量（不静默丢字） */
 export function clipMultiline(text: string, maxChars: number): string {
-  const clean = text.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").trim();
+  const clean = text.replace(/\r\n/g, "\n").replace(/(?<![ \t])[ \t]+$/gm, "").trim();
   if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, maxChars)}\n… 已截断（原 ${clean.length} 字）`;
+  const head = clean.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
+  return `${head}\n… 已截断（原 ${clean.length} 字）`;
 }
 
 /**
@@ -113,7 +105,7 @@ export function formatToolArgsFull(args: unknown, toolName: string = ""): string
   } else {
     text = String(args);
   }
-  return clipMultiline(text, MAX_ARGS_FULL);
+  return clipMultiline(maskProgressSecrets(text), MAX_ARGS_FULL);
 }
 
 /**
@@ -268,17 +260,14 @@ export function toSingleLine(text: string, maxChars: number): string {
   if (compact.length <= maxChars) return compact;
   const head = Math.ceil((maxChars - 1) / 2);
   const tail = Math.floor((maxChars - 1) / 2);
-  return `${compact.slice(0, head)}…${compact.slice(compact.length - tail)}`;
+  const start = compact.slice(0, head).replace(/[\uD800-\uDBFF]$/, "");
+  const end = compact.slice(compact.length - tail).replace(/^[\uDC00-\uDFFF]/, "");
+  return `${start}…${end}`;
 }
 
-/** 耗时格式化：<1s 用 ms，<1min 用一位小数秒，再长用 m+s */
+/** 慢调用全程按秒显示，便于用户按耗时指明要优化的命令。 */
 export function formatDuration(ms: number): string {
-  const safe = Math.max(0, ms);
-  if (safe < 1000) return `${Math.round(safe)}ms`;
-  if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
-  const minutes = Math.floor(safe / 60_000);
-  const seconds = Math.round((safe % 60_000) / 1000);
-  return `${minutes}m${seconds}s`;
+  return `${(Math.max(0, ms) / 1000).toFixed(2)}s`;
 }
 
 /**
@@ -294,50 +283,25 @@ export function inlineCode(text: string): string {
   return `\`\` ${text} \`\``;
 }
 
-/**
- * 行程清单的一行（markdown）。
- * 状态判定优先级：已中断 > 进行中 > 失败 > 成功。
- *
- * 不再用 padEnd 对齐工具名：加粗后渲染宽度不等，补空格反而参差。
- */
-export function formatProgressLine(entry: ProgressEntry, now: number = Date.now()): string {
-  const icon = entry.aborted
-    ? "⛔"
-    : entry.endedAt == null
-      ? entry.awaiting
-        ? "🛰"
-        : "⏳"
-      : entry.ok === false
-        ? "❌"
-        : "✅";
-  const name = `**${entry.toolName}**`;
-  const detail = entry.detail ? `  ${inlineCode(entry.detail)}` : "";
-  const cost = entry.aborted
-    ? "  · 已中断"
-    : entry.endedAt != null
-      ? `  · ${formatDuration(entry.endedAt - entry.startedAt)}`
-      : entry.awaiting
-        ? `  · 后台跑 ${formatDuration(Math.max(0, now - entry.startedAt))}`
-        : "";
-  return `${icon} ${name}${detail}${cost}`;
+/** 运行预览、逐项展开和静态卡共用同样的时间和状态。阈值用原始毫秒，不能先四舍五入。 */
+export function formatProgressLine(step: ProgressStepDetail, detail = step.summary): string {
+  const icon = step.aborted ? "⛔ 已中断" : step.running ? "⏳" : step.ok ? "✅" : "❌";
+  const heat = step.ms > 10_000 ? "🔴" : "🟡";
+  const command = detail ? `  ${inlineCode(toSingleLine(detail, 60))}` : "";
+  return `${heat} **${formatDuration(step.ms)}** · ${icon} **${step.toolName}**${command}`;
 }
 
-/**
- * 单步渲染：短命令仍用行内代码（省高度），长命令 / 多行命令改用代码块。
- *
- * 行内代码在飞书里不折行，长命令会被中部省略成 `tail -4 ~/github/pi/feishu/re...e('/Users/…`，
- * 关键参数正好被吃掉。代码块会自动折行，最多显示 3 行，再长就在块尾标出剩余行数。
- */
-export function formatProgressBlock(entry: ProgressEntry, now: number = Date.now()): string {
-  const code = (entry.argsFull ?? "").trim() || entry.detail;
-  const multiline = code.includes("\n");
-  if (!code || (!multiline && code.length <= INLINE_COMMAND_CHARS)) {
-    return formatProgressLine(entry, now);
-  }
-  const head = formatProgressLine({ ...entry, detail: "" }, now);
-  const lines = code.split("\n");
-  const shown = lines.slice(0, STEP_CODE_MAX_LINES);
-  const restLines = lines.length - shown.length;
-  const fenced = ["```", ...shown, ...(restLines > 0 ? [`… 还有 ${restLines} 行`] : []), "```"];
-  return `${head}\n${fenced.join("\n")}`;
+/** 保护围栏：命令和工具输出本身也可能包含 Markdown 代码块。 */
+export function codeBlock(text: string): string {
+  return ["```", text.replace(/```/g, "``\u200b`"), "```"].join("\n");
+}
+
+/** 流式预览和兜底卡不支持逐条展开；短命令行内显示，长命令及结果保留换行。 */
+export function formatProgressBlock(step: ProgressStepDetail, limit = 500): string {
+  const args = step.args.trim() || step.summary;
+  const compact = !args.includes("\n") && args.length <= Math.min(60, limit);
+  const lines = [formatProgressLine(step, compact ? args : "")];
+  if (!compact) lines.push(codeBlock(clipMultiline(args, limit)));
+  if (step.output) lines.push(codeBlock(clipMultiline(step.output, limit)));
+  return lines.join("\n");
 }

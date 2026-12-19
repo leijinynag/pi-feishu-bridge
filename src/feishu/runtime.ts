@@ -37,7 +37,8 @@ export type StopConversationResult =
       status: "stopped";
       message: string;
       body: string;
-      /** 停止时的过程清单；卡片回调要把同样的内容放回响应卡，否则清单会被刷没 */
+      /** 停止回调同样需要总步数和可展开的慢调用详情，只有纯文本的旧调用方仍可回传 progress。 */
+      steps?: ReplyCardSink["progressSteps"];
       progress?: string;
     }
   | { status: "not_running"; message: string }

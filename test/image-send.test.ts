@@ -314,7 +314,6 @@ test("TC-BRIDGE-IMG-15 回复收尾发图用的是原文（卡片正文才 strip
     { replyToMessageId: "om_parent" },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     transport as any,
-    { progressMode: false } as any,
   );
   await card.completeWithAnswer(`登录页动效见下：![登录页动效](${png})`);
   assert.deepEqual(sent, [png], `应把 ${png} 发出去，实际发出 ${sent.length} 张`);

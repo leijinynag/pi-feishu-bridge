@@ -131,7 +131,7 @@ test("continuation card can override the default header title", () => {
   assert.equal(headerTitle(done), "回复（接上条）");
 });
 
-test("收尾卡把每步渲染成折叠面板，含完整入参与出参", async () => {
+test("收尾卡把慢调用渲染成折叠面板，含完整入参与出参", async () => {
   const { buildCardKitCardJson } = await import("../src/feishu/card-builder.ts");
   const card: any = buildCardKitCardJson({
     status: "done",
@@ -141,9 +141,8 @@ test("收尾卡把每步渲染成折叠面板，含完整入参与出参", async
         toolName: "bash",
         ok: true,
         aborted: false,
-        awaiting: false,
         running: false,
-        ms: 47,
+        ms: 1470,
         summary: "tail -4 ~/github/.pi/feishu/restart-trace.log",
         args: "tail -4 ~/github/.pi/feishu/restart-trace.log",
         output: "19:22:39 [pid 65652] 结束",
@@ -151,15 +150,15 @@ test("收尾卡把每步渲染成折叠面板，含完整入参与出参", async
     ],
   });
   const panels = card.body.elements.filter((el: any) => el.tag === "collapsible_panel");
-  // 这张卡没开清单：只剩一个外层「执行过程」面板，每步面板收在里面
+  // 只有一个外层慢调用面板，单步详情默认收起。
   assert.equal(panels.length, 1);
-  assert.match(panels[0].header.title.content, /执行过程（共 1 步）/);
+  assert.match(panels[0].header.title.content, /已执行 1 步 · 1 条慢调用/);
   const step = panels[0].elements.find((el: any) =>
     String(el.header?.title?.content ?? "").includes("bash"),
   );
   assert.ok(step, "没找到 bash 的执行详情面板");
   assert.match(step.header.title.content, /✅ \*\*bash\*\*/);
-  assert.match(step.header.title.content, /47ms/);
+  assert.match(step.header.title.content, /1\.47s/);
   const text = JSON.stringify(step.elements);
   assert.match(text, /入参/);
   assert.match(text, /tail -4 ~\/github\/\.pi\/feishu\/restart-trace\.log/);

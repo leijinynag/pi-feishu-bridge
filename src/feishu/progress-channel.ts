@@ -31,12 +31,12 @@ export type ProgressChannelDeps = {
 export class ProgressChannel {
   private readonly deps: ProgressChannelDeps;
   private source: (() => ProgressSnapshot) | undefined;
-  /** 去重键用「实际发出去的 content」：原文可能带空白，用原文比较会重复发送 */
-  private lastBody: string | null = null;
+  private readonly body: ElementTextChannel;
   private lastTitle: string | null = null;
 
   constructor(deps: ProgressChannelDeps) {
     this.deps = deps;
+    this.body = new ElementTextChannel(deps, "progress");
   }
 
   /**
@@ -64,10 +64,10 @@ export class ProgressChannel {
   }
 
   /** 推送最新快照；内容与标题各走一条接口，各自去重 */
-  async tick(): Promise<void> {
+  async tick(flush = false): Promise<void> {
     if (!this.deps.enabled || !this.deps.cardId()) return;
     const snap = this.snapshot();
-    await this.putBody(snap.body);
+    await this.body.put(snap.body, flush);
     await this.patchTitle(snap.title);
   }
 
@@ -76,39 +76,7 @@ export class ProgressChannel {
    * 关掉 streaming_mode 后内容接口就不能再用了，此刻不推就永远推不上去。
    */
   async flush(): Promise<void> {
-    await this.tick();
-  }
-
-  private async putBody(text: string) {
-    const content = text.trim() || " "; // 飞书不接受空内容，空清单用一个空格占位
-    if (content === this.lastBody) return;
-    const cardId = this.deps.cardId();
-    if (!cardId) return;
-    try {
-      const token = await this.deps.getToken();
-      const seq = this.deps.nextSequence();
-      const res = await fetch(
-        `${this.deps.baseUrl()}/open-apis/cardkit/v1/cards/${cardId}/elements/progress/content`,
-        {
-          method: "PUT",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ content, sequence: seq, uuid: `${cardId}_progress_${seq}` }),
-        },
-      );
-      if (!res.ok) {
-        debugLog("feishu.cardkit.progress_error", {
-          seq,
-          status: res.status,
-          body: (await res.text()).slice(0, 200),
-        });
-        return;
-      }
-      this.lastBody = content;
-    } catch (e) {
-      debugLog("feishu.cardkit.progress_throw", {
-        error: e instanceof Error ? e.message : String(e),
-      });
-    }
+    await this.tick(true);
   }
 
   /**
@@ -156,16 +124,16 @@ export class ProgressChannel {
 }
 
 /**
- * 单个文本元件通道（目前用于卡片顶部的子 agent 横幅，element_id: subagents）。
- *
- * 为什么不复用 ProgressChannel：那个通道带折叠面板标题、按 mode 开关状态，
- * 横幅只是一个 markdown 元件，逻辑简单到不值得共享耦合。
+ * 顶部状态栏与折叠清单各用一个文本通道。只缓存飞书已确认的内容，
+ * 同一元件最多一个在途请求；慢网络时下一次 tick 取最新状态，不排队重播旧帧。
  */
 export class ElementTextChannel {
   private readonly deps: ProgressChannelDeps;
   private readonly elementId: string;
   private source: (() => string) | undefined;
   private last: string | null = null;
+  private inFlight?: Promise<void>;
+  private retryAt = 0;
 
   constructor(deps: ProgressChannelDeps, elementId: string) {
     this.deps = deps;
@@ -196,14 +164,24 @@ export class ElementTextChannel {
   }
 
   async flush(): Promise<void> {
-    await this.tick();
+    await this.put(this.snapshot(), true);
   }
 
-  private async put(text: string) {
+  async put(text: string, flush = false) {
+    if (!this.deps.enabled) return;
+    if (flush && this.inFlight) await this.inFlight;
+    if (this.inFlight || (!flush && Date.now() < this.retryAt)) return;
     const content = text.trim() || " "; // 飞书不接受空内容，空横幅用一个空格占位
-    if (content === this.last) return;
     const cardId = this.deps.cardId();
-    if (!cardId) return;
+    if (!cardId || content === this.last) return;
+    this.inFlight = this.write(cardId, content).finally(() => {
+      this.inFlight = undefined;
+    });
+    await this.inFlight;
+  }
+
+  private async write(cardId: string, content: string) {
+    const channel = this.elementId === "progress" ? "progress" : "element";
     try {
       const token = await this.deps.getToken();
       const seq = this.deps.nextSequence();
@@ -215,22 +193,24 @@ export class ElementTextChannel {
           body: JSON.stringify({ content, sequence: seq, uuid: `${cardId}_${this.elementId}_${seq}` }),
         },
       );
-      if (!res.ok) {
-        debugLog("feishu.cardkit.element_error", {
-          elementId: this.elementId,
-          seq,
-          status: res.status,
-          body: (await res.text()).slice(0, 200),
-        });
+      // CardKit 业务错误也会返回 HTTP 200；误记为成功会让稳定的人数长期停在上一帧。
+      const result = await res.json() as { code?: number };
+      if (res.ok && result.code === 0) {
+        this.last = content;
+        this.retryAt = 0;
         return;
       }
-      this.last = content;
+      debugLog(`feishu.cardkit.${channel}_error`, {
+        elementId: this.elementId, seq, status: res.status, code: result.code,
+      });
     } catch (e) {
-      debugLog("feishu.cardkit.element_throw", {
+      debugLog(`feishu.cardkit.${channel}_throw`, {
         elementId: this.elementId,
         error: e instanceof Error ? e.message : String(e),
       });
     }
+    this.last = null;
+    this.retryAt = Date.now() + 1_000;
   }
 }
 

@@ -5,7 +5,10 @@
 import { randomUUID } from "node:crypto";
 import { debugLog } from "./debug.ts";
 import { registerLiveCard, unregisterLiveCard, type LiveCardSink } from "./live-cards.ts";
-import { countRunning, hasSubagentWork, renderSubagentStatusCard, type SubagentStatusView } from "./subagent-status.ts";
+import {
+  countRunning, describeSubagentStatus, hasSubagentWork, renderSubagentStatusCard,
+  type SubagentStatusView, type SubagentSummary,
+} from "./subagent-status.ts";
 
 export type SubagentStatusCardOps = {
   openCard: (card: object) => Promise<string | undefined>;
@@ -54,13 +57,18 @@ export class SubagentStatusCardController implements LiveCardSink {
   /** 等待已经入队的网络动作，不推进节流时钟。 */
   flush(): Promise<void> { return this.queue; }
 
-  setView(view: SubagentStatusView): void {
+  /** 新一轮只继承仍在执行的批次，不回放上一轮的结束状态。 */
+  get activeSummary(): SubagentSummary | undefined {
+    if (this.batch) return describeSubagentStatus(this.batch.view, { phase: "active" });
+  }
+
+  /** 主卡同步拿到与独立卡相同的批次快照，不等开卡回包，也不受网络节流影响。 */
+  setView(view: SubagentStatusView): SubagentSummary | undefined {
     if (this.disposed) return;
     let batch = this.batch;
     if (!batch && !hasSubagentWork(view)) return;
     if (this.ops.isEnabled?.() === false) {
-      if (batch) this.close(batch, "interrupted");
-      return;
+      return batch ? this.close(batch, "interrupted") : undefined;
     }
     if (!batch) {
       batch = {
@@ -79,10 +87,10 @@ export class SubagentStatusCardController implements LiveCardSink {
     batch.lowerBound ||= batch.trackingGap || Boolean(view.truncated && hasSubagentWork(view));
     batch.failed ||= view.hasFailure;
     if (!hasSubagentWork(view)) {
-      this.close(batch, batch.trackingGap ? "interrupted" : "done");
-      return;
+      return this.close(batch, batch.trackingGap ? "interrupted" : "done");
     }
     this.schedule(batch);
+    return this.activeSummary;
   }
 
   /** 主回复与人数卡独立，轮次切换不冻结；结束时仅校准最后一帧。 */
@@ -151,12 +159,12 @@ export class SubagentStatusCardController implements LiveCardSink {
     this.batch = undefined;
     this.closed = true;
     if (batch.timer) clearTimeout(batch.timer);
+    const view = { ...batch.view, hasFailure: batch.failed };
+    const options = { phase, peak: batch.peak, lowerBound: batch.lowerBound };
     this.enqueue(async () => {
       try {
         if (!batch.messageId) return;
-        const card = renderSubagentStatusCard({ ...batch.view, hasFailure: batch.failed }, {
-          phase, peak: batch.peak, lowerBound: batch.lowerBound,
-        });
+        const card = renderSubagentStatusCard(view, options);
         // 终态更新是幂等的；重试仍写同一消息，不另发通知。
         for (let attempt = 1; attempt <= 2; attempt++) {
           try {
@@ -171,6 +179,7 @@ export class SubagentStatusCardController implements LiveCardSink {
         if (!this.batch) unregisterLiveCard(this);
       }
     });
+    return describeSubagentStatus(view, options);
   }
 
   /** 重启或会话替换不等于任务已完成。仍需等在途开卡拿到 ID。 */

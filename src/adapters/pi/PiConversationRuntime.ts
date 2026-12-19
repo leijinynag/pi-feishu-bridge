@@ -6,6 +6,7 @@ import type { ReplyCardSink } from "../../feishu/reply-card.ts";
 import type { ConversationRuntime, StopConversationResult } from "../../feishu/runtime.ts";
 import type { FeishuUiNotifyPayload } from "../../feishu/ui-notify.ts";
 import { renderSubagentBanner } from "../../feishu/subagent-status.ts";
+import { ReplyActivity } from "./reply-activity.ts";
 import { PiSessionCommands } from "./pi-session-commands.ts";
 import { extractLastAssistantText } from "./pi-session-sdk.ts";
 import type { ActiveRun } from "./pi-session-tools.ts";
@@ -86,13 +87,16 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
       const session = await this.ensureSessionFresh(key);
       const run: ActiveRun = { session, runId: status?.runId, stopped: false, status, onDelta, askHistory: [] };
       this.activeRuns.set(key, run);
-      // 独立卡贯穿主回复与后台阶段；仅关闭独立卡时继续在原卡展示横幅。
-      if (status && !this.independentSubagentCard() && typeof (status as any).setSubagentStatusSource === "function") {
-        (status as any).setSubagentStatusSource(() => {
-          const monitor = this.subagentMonitors.get(key);
-          if (!monitor) return "";
-          return renderSubagentBanner(monitor.getView().active);
-        });
+      // 实际轮到本次请求时再绑定，避免排队的卡片读到上一轮的进度。
+      if (status?.setSubagentStatusSource) {
+        if (this.independentSubagentCard()) {
+          const activity = new ReplyActivity(this.subagentCards.get(key)?.activeSummary);
+          run.activity = activity;
+          status.setSubagentStatusSource(() => activity.render());
+        } else {
+          // 显式关闭独立卡的会话仍使用原有详细横幅。
+          status.setSubagentStatusSource(() => renderSubagentBanner(this.subagentMonitors.get(key)?.getView().active ?? []));
+        }
       }
       this.bridge?.beginFeishuInput(session.sessionId);
       this.enterFeishuTurn(key);

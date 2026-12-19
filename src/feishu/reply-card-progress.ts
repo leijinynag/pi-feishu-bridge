@@ -4,7 +4,18 @@ import type { ReplyCardFinalStatus } from "./card-builder.ts";
 import type { resolveStreamOptions } from "./reply-card-options.ts";
 import { debugLog } from "./debug.ts";
 import { SubagentBanner } from "./subagent-banner.ts";
-import { ProgressTracker, progressNeedsElement } from "./progress-note.ts";
+import {
+  OVERSIZE_PROGRESS_BYTES, ProgressTracker, progressNeedsElement, trimProgressToBytes,
+} from "./progress-note.ts";
+
+/** 按行裁剪可能留下半个命令代码块。以 formatProgressLine 的步骤头为界，整步保留。 */
+function fitStepPreview(text: string): string {
+  const clipped = trimProgressToBytes(text, OVERSIZE_PROGRESS_BYTES);
+  if (clipped === text) return text;
+  const start = clipped.search(/^(?:✅|❌|⛔|⏳|🛰) \*\*/mu);
+  const notice = "… 较早步骤已省略";
+  return start < 0 ? notice : `${notice}\n${clipped.slice(start)}`;
+}
 
 /** 上下文用量压成 64.7k 这种短写法 */
 function formatTokens(tokens: number): string {
@@ -65,8 +76,6 @@ function extractMessageText(message: unknown): string {
 export class ReplyCardProgress {
   /** 工具执行过程清单；off 档也建一个但不能渲染，省得到处判空 */
   private readonly tracker: ProgressTracker;
-  /** steps 档是否走「每步一个折叠面板」通道（体积超限会回落成 false） */
-  private stepsAsPanels: boolean;
   /** 正在跑的子 agent；横幅只在流式卡上有元件，静态卡不展示 */
   private readonly subagents = new SubagentBanner(undefined, {
     // 后台委派真正跑完时才定格清单那一行，否则会提前显示「已完成」
@@ -79,7 +88,6 @@ export class ReplyCardProgress {
   /** 最近一条 assistant 消息的上下文总量与模型，收尾时写进底部 note */
   private contextTokens: number | undefined;
   private modelLabel: string | undefined;
-  private readonly streamOpts: ReturnType<typeof resolveStreamOptions>;
   /** 会话级子任务状态源（widget 快照/RPC 兜底产生的横幅文本） */
   private subagentStatusSource?: () => string;
   /** 当前正在跑的 subagent_wait 工具调用 id（结束/打断时清掉等待进度行） */
@@ -91,12 +99,10 @@ export class ReplyCardProgress {
   constructor(key: string, runId: string, options: ReturnType<typeof resolveStreamOptions>) {
     this.key = key;
     this.runId = runId;
-    this.streamOpts = options;
-    this.stepsAsPanels = this.streamOpts.progressMode === "steps";
     this.tracker = new ProgressTracker({
-      mode: this.streamOpts.progressMode,
-      maxLines: this.streamOpts.progressMaxLines,
-      timeoutSeconds: this.streamOpts.progressTimeoutSeconds,
+      mode: options.progressMode,
+      maxLines: options.progressMaxLines,
+      timeoutSeconds: options.progressTimeoutSeconds,
     });
   }
 
@@ -123,35 +129,22 @@ export class ReplyCardProgress {
 
   streamOptions(): CardKitStreamOptions {
     return {
-      progressEnabled: progressNeedsElement(this.streamOpts.progressMode),
-      // steps 档：清单改由「每步一个折叠面板」承载（收起一行、展开看全命令与出参）
-      stepPanels: this.stepsAsPanels,
-      onStepPanelsDisabled: (reason) => {
-        // 卡片体积/元件数超限：退回 markdown 清单，别让过程凭空消失
-        debugLog("feishu.reply_card.step_panels_fallback", { reason });
-        this.stepsAsPanels = false;
-      },
-      // 横幅跟着流式卡走：没流式就没预留元件，PUT 不上去
+      progressEnabled: progressNeedsElement(this.tracker.mode),
       subagentsEnabled: true,
-      // steps / smart 档清单有多行，收进折叠面板；action / timeout 档只有一行，展开更直接
-      // steps 档不用外层折叠面板了（每步自己就是一个面板），smart 档仍然收起来
-      progressCollapsed: this.streamOpts.progressMode === "smart",
+      progressCollapsed: this.tracker.mode === "steps" || this.tracker.mode === "smart",
     };
   }
 
-  bind(cardkit: CardKitStream) {
-    // 清单由 tick 驱动刷新：Pi 在单个工具运行期间不发任何事件，
-    // 只有让 CardKitStream 每次 tick 主动取数，timeout 档的「已执行 Ns」才会长。
-    // title 是折叠面板收起后唯一能看到的一行，必须跟 body 一起取。
-    // steps 档：清单已经由每步折叠面板逐条画上去，markdown 元件留空省体积；
-    // 面板通道被体积上限打回时 stepsAsPanels 置 false，这里自动退回清单文本。
+  bind(cardkit: CardKitStream, isRunning: () => boolean) {
+    // 运行时始终更新同一个折叠清单，避免动态面板只能追加前 12 步。
+    // 仅裁剪展示文本，保留最近的步骤。终态仍用完整记录生成可逐步展开的入参和出参。
+    const steps = this.tracker.mode === "steps";
     cardkit.setProgressSource(() => ({
-      title: this.tracker.renderTitle(),
-      body: this.stepsAsPanels ? "" : (this.tracker.render() ?? ""),
+      title: steps ? "查看执行过程" : this.tracker.renderTitle(),
+      body: steps ? fitStepPreview(this.progressText) : this.progressText,
     }));
-    // 子 agent 横幅同理：靠 tick 刷「已跑 Ns」，事件本身不会再来
-    cardkit.setStepPanelsSource(() => this.tracker.stepDetails());
-    cardkit.setSubagentsSource(() => this.renderSubagentBanner());
+    // 停止、暂停等选择、正常收尾均不能把旧「执行中」定格在主卡上。
+    cardkit.setSubagentsSource(() => isRunning() ? this.renderSubagentBanner() : "");
   }
 
   /**

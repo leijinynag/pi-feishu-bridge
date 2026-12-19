@@ -4,6 +4,7 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { debugLog } from "../../feishu/debug.ts";
 import { isNoticeStage, type NoticeStage } from "../../feishu/stage-notice.ts";
 import type { ReplyCardSink } from "../../feishu/reply-card.ts";
+import type { ReplyActivity } from "./reply-activity.ts";
 import {
   buildAskCard,
   cancelAskBySession,
@@ -26,6 +27,7 @@ export type ActiveRun = {
   runId?: string;
   stopped: boolean;
   status?: ReplyCardSink;
+  activity?: ReplyActivity;
   /** 当前轮流式回调（由 promptWithImages 设置） */
   onDelta?: (delta: string) => void;
   /** 正在等 feishu_ask 作答：硬超时要顺延，不能把等待时间算成模型超时 */

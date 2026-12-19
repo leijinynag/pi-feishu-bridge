@@ -2,7 +2,7 @@
  * 回复呈现：
  * - 默认 CardKit streaming_mode：客户端逐字打印（print_step=1）
  * - 关闭流式时：先「回复中」卡，结束一次写入全文
- * - 不展示工具/阶段过程
+ * - 主卡状态栏与执行过程由 ReplyCardProgress 分别驱动
  */
 import { randomUUID } from "node:crypto";
 import {
@@ -226,7 +226,7 @@ export class ReplyCard implements ReplyCardSink {
           },
         },
       );
-      this.progress.bind(this.cardkit);
+      this.progress.bind(this.cardkit, () => this.status === "running");
       debugLog("feishu.reply_card.cardkit_ready", {
         key: this.key,
         runId: this.runId,

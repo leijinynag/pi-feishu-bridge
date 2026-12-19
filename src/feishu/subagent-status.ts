@@ -315,11 +315,14 @@ export function countRunning(view: SubagentStatusView): number {
   return view.active.filter(entry => entry.state === "running").length;
 }
 
-/** 只允许数值和固定文案进飞书，不能把任务、角色、路径或工具名带入状态卡。 */
-export function renderSubagentStatusCard(
-  view: SubagentStatusView,
-  options: { phase: "active" | "done" | "interrupted" | "restart"; peak?: number; lowerBound?: boolean },
-): object {
+type StatusOptions = {
+  phase: "active" | "done" | "interrupted" | "restart";
+  peak?: number;
+  lowerBound?: boolean;
+};
+
+/** 两张卡共用同一口径；只输出数值和固定文案，不传任务、角色、路径或工具名。 */
+export function describeSubagentStatus(view: SubagentStatusView, options: StatusOptions) {
   const running = countRunning(view);
   const queued = view.active.filter(entry => entry.state === "queued" || entry.state === "pending").length;
   const lower = view.truncated ? "至少 " : "";
@@ -344,6 +347,13 @@ export function renderSubagentStatusCard(
     template = "grey";
     body = `当前运行状态未知。${peak}`;
   }
+  return { phase: options.phase, title, body, template };
+}
+
+export type SubagentSummary = ReturnType<typeof describeSubagentStatus>;
+
+export function renderSubagentStatusCard(view: SubagentStatusView, options: StatusOptions): object {
+  const { title, body, template } = describeSubagentStatus(view, options);
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: { template, title: { tag: "plain_text", content: title } },

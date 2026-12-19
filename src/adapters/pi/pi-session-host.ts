@@ -88,16 +88,20 @@ export abstract class PiSessionHost extends PiSessionTools {
 
   private onSubagentView(key: string, view: SubagentStatusView) {
     if (!hasSubagentWork(view) && !this.subagentCards.has(key)) return;
-    this.ensureSubagentCard(key)?.setView(view);
+    const summary = this.ensureSubagentCard(key)?.setView(view);
+    if (summary) this.activeRuns.get(key)?.activity?.setAgents(summary);
   }
 
-  /** 只分流派发和等待事件，避免原回复卡显示任务内容。关卡时沿用旧横幅。 */
+  /** 派发和等待只通知状态栏，不把任务详情交给原卡的工具清单。 */
   private forwardSessionEvent(key: string, monitor: SubagentStatusMonitor, event: any, status?: ActiveRun["status"]) {
     if (this.subagentMonitors.get(key) !== monitor) return;
     if (event.type === "agent_settled" || event.type?.startsWith("tool_execution_")) {
       monitor.handleSessionEvent(event);
-      if (["subagent", "subagent_workflow", "subagent_resume", "subagent_wait"].includes(event.toolName)
-          && this.independentSubagentCard()) return;
+      const activity = this.activeRuns.get(key)?.activity;
+      const hidden = ["subagent", "subagent_workflow", "subagent_resume", "subagent_wait"].includes(event.toolName)
+        && (Boolean(activity) || this.independentSubagentCard());
+      activity?.observe(event, hidden);
+      if (hidden) return;
     }
     status?.updateFromEvent(event);
   }
@@ -427,6 +431,7 @@ export abstract class PiSessionHost extends PiSessionTools {
       this.forwardSessionEvent(key, monitor, event, run?.status);
       const delta = extractAssistantTextDelta(event);
       if (delta && run && !run.stopped) {
+        run.activity?.touch();
         // 优先 onDelta（与 prompt 绑定）；否则直接 append 到 status 卡
         if (run.onDelta) run.onDelta(delta);
         else if (run.status && typeof (run.status as any).append === "function") {

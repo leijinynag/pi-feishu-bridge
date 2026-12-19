@@ -8,7 +8,7 @@ import {
 import { buildMarkdownCardParts, buildPostMessages, chooseMessageMode } from "./rich-text.ts";
 import { withRetry } from "./retry.ts";
 import { extractTextFromMsgType } from "./interactive-card.ts";
-import { FeishuCardActionWebhook } from "./card-action-webhook.ts";
+import { FeishuCardActionWebhook, normalizeTimestampMs } from "./card-action-webhook.ts";
 import { createSanitizingSdkLogger } from "./sdk-logger.ts";
 import { sendLocalImage } from "./image-send.ts";
 import { sendLocalFile, uploadFile } from "./file-send.ts";
@@ -20,6 +20,13 @@ import { autoSyncSlashCommands } from "./slash-commands.ts";
 import type { WsConnectionStatus } from "./ws-status.ts";
 
 const TEXT_CHUNK_MAX_BYTES = 120 * 1024;
+
+/**
+ * 历史消息判定的时钟偏差容忍（毫秒）。
+ * 飞书事件里的 message.create_time 由服务端打点，本机时钟可能略快于服务端；
+ * 不留一点余量会把重连后刚发的新消息误判成历史消息丢掉。
+ */
+export const WS_HISTORY_CLOCK_SKEW_MS = 2_000;
 
 /** 群类型查询失败的负缓存时长：缺 `im:chat` 权限时不要每条消息都打一次接口 */
 const CHAT_MODE_UNKNOWN_TTL_MS = 5 * 60_000;
@@ -62,6 +69,13 @@ export class FeishuTransport {
   private running = false;
   /** WS 终态失败标记（onError：重试耗尽/不可重试）。isRunning() 据此不再假装「运行中」。 */
   private wsFailed = false;
+  /**
+   * 当前 WS 连接的就绪时刻（毫秒）。早于它创建的消息属于断连前的历史消息，
+   * 收到也直接丢弃；0 表示尚未就绪（未开始连接/已 stop），不做历史拦截。
+   */
+  private wsReadyEpochMs = 0;
+  /** 是否处于重连中：这期间到达的事件必然是断连前的积压消息，一律丢弃 */
+  private wsReconnecting = false;
   private botOpenId: string | undefined;
   /** chat_id → 群类型正向缓存（带写入时间；超过 TTL 视为过期，见 DEFAULT_CHAT_MODE_TTL_MS） */
   private readonly chatModeCache = new Map<string, ChatModeCacheEntry>();
@@ -283,10 +297,14 @@ export class FeishuTransport {
     this.wsClient = new lark.WSClient(this.buildWsClientParams(lark, domain));
 
     this.running = true;
+    // 建连期间收到的消息也按「连接就绪前的历史消息」处理；onReady/onReconnected 会刷新该时刻。
+    this.wsReadyEpochMs = Date.now();
     try {
       this.wsClient.start({ eventDispatcher: dispatcher });
     } catch (error) {
       this.running = false;
+      this.wsReadyEpochMs = 0;
+      this.wsReconnecting = false;
       try { await this.cardActionWebhook?.stop(); } catch {}
       this.cardActionWebhook = undefined;
       throw error;
@@ -310,20 +328,27 @@ export class FeishuTransport {
       wsConfig: { pingTimeout: cfg.wsPingTimeoutSec ?? DEFAULT_WS_PING_TIMEOUT_SEC },
       onReady: () => {
         this.wsFailed = false;
+        this.wsReconnecting = false;
+        this.wsReadyEpochMs = Date.now();
         debugLog("feishu.ws.ready", {});
       },
       onError: (error: Error) => {
         // SDK 语义：初连失败且重试耗尽（或 autoReconnect=false）才回调，属终态失败。
         this.wsFailed = true;
+        this.wsReconnecting = false;
         debugLog("feishu.ws.error", {
           error: error instanceof Error ? error.message : String(error),
         });
       },
       onReconnecting: () => {
+        this.wsReconnecting = true;
         debugLog("feishu.ws.reconnecting", { status: this.getWsConnectionStatus() });
       },
       onReconnected: () => {
         this.wsFailed = false;
+        this.wsReconnecting = false;
+        // 重连成功即新的就绪时刻：断连期间积压/重推的历史消息一律丢弃。
+        this.wsReadyEpochMs = Date.now();
         debugLog("feishu.ws.reconnected", {});
       },
     };
@@ -341,6 +366,8 @@ export class FeishuTransport {
   async stop() {
     this.running = false;
     this.wsFailed = false;
+    this.wsReadyEpochMs = 0;
+    this.wsReconnecting = false;
     if (this.groupAvatarTimer) {
       clearInterval(this.groupAvatarTimer);
       this.groupAvatarTimer = undefined;
@@ -422,6 +449,15 @@ export class FeishuTransport {
     const sender = event?.sender;
     if (!message) return;
 
+    if (this.isHistoryMessage(message, data)) {
+      debugLog("feishu.message.discarded_history", {
+        messageId: message.message_id,
+        createTime: message.create_time,
+        readyEpochMs: this.wsReadyEpochMs,
+      });
+      return;
+    }
+
     const cfg = this.effectiveConfig();
     if (sender?.sender_type === "bot" && cfg.ignoreBotMessages !== false) {
       debugLog("feishu.message.ignored_bot", {
@@ -499,6 +535,33 @@ export class FeishuTransport {
         error: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  /**
+   * 是否属于「重新连接前的历史消息」。
+   *
+   * 飞书 WS 断线重连（含桥接重启后重新建连）时，服务端会把断连期间积压/待确认的
+   * 事件补发过来。这些消息的 create_time 早于当前连接就绪时刻，不应在恢复后
+   * 突然触发一轮新回复，直接丢弃。
+   * 时间戳缺失时无法判断，保持原有行为（放行）；留 WS_HISTORY_CLOCK_SKEW_MS
+   * 容忍本机与服务端的时钟偏差。
+   */
+  private isHistoryMessage(message: any, data: any): boolean {
+    if (this.wsReconnecting) return true;
+    if (!this.wsReadyEpochMs) return false;
+    const candidates = [
+      message?.create_time,
+      data?.create_time,
+      data?.header?.create_time,
+      data?.event?.message?.create_time,
+    ];
+    let createdMs: number | undefined;
+    for (const raw of candidates) {
+      createdMs = normalizeTimestampMs(raw);
+      if (createdMs !== undefined) break;
+    }
+    if (createdMs === undefined) return false;
+    return createdMs < this.wsReadyEpochMs - WS_HISTORY_CLOCK_SKEW_MS;
   }
 
   private async handleCardAction(data: any) {

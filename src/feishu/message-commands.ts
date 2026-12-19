@@ -19,7 +19,7 @@ import type { PoolPanelPage } from "./pool-panel-types.ts";
 import { sendCollectionIntakeCard } from "./pool-intent-actions.ts";
 import { isTopicMessage, sendCommandCard } from "./command-card.ts";
 import { formatWsConnectionStatus } from "./ws-status.ts";
-import type { ConversationRuntime } from "./runtime.ts";
+import type { ConversationRuntime, McpSessionStatus } from "./runtime.ts";
 import type { FeishuBridgeStore } from "./bridge-store.ts";
 import type { FeishuScheduleService } from "./schedule-service.ts";
 import type { FeishuApprovalService } from "./approval-service.ts";
@@ -203,9 +203,9 @@ export async function handleFeishuCommand(
   }
 
   if (command.name === "mcp") {
-    // 私聊门（fail-closed）：报告含配置路径与端点细节，群聊里发会暴露给全群（与 /setup 同口径）
+    // 私聊门（fail-closed）：报告含配置路径与会话状态，群聊里发会暴露给全群（与 /setup 同口径）
     if (msg.chatType !== "p2p") {
-      await transport.replyText(msg.messageId, "/mcp 仅支持在与机器人的私聊中使用（报告含配置与端点细节）。");
+      await transport.replyText(msg.messageId, "/mcp 仅支持在与机器人的私聊中使用（报告含配置路径与会话状态）。");
       return true;
     }
     // 身份门（fail-closed）：拿不到发送者身份一律拒绝，与 /compact、/search 同口径
@@ -219,10 +219,15 @@ export async function handleFeishuCommand(
       await transport.replyText(msg.messageId, "无法确认该会话属于你本人，已拒绝执行（fail-closed）。");
       return true;
     }
-    // 只读：读 settings/mcp.json + 对已启用 HTTP 端点做 GET 探测，无任何写操作。
-    // 工作区目录取 conversations.getStatus(key).cwd（与 /status 同源）。
+    // 与 /status 共用工作区，读取同一个 key 的快照，禁止为查询新建会话或访问服务。
     const workspaceCwd = conversations.getStatus(key).cwd;
-    const report = await buildMcpStatusReport(workspaceCwd);
+    let snapshot: McpSessionStatus | undefined;
+    try {
+      snapshot = conversations.getMcpStatus?.(key);
+    } catch {
+      debugLog("feishu.mcp.snapshot_unavailable", { fallback: "config" });
+    }
+    const report = await buildMcpStatusReport(workspaceCwd, snapshot);
     await transport.replyText(msg.messageId, report);
     return true;
   }

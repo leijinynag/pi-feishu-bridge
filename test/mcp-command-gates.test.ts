@@ -7,7 +7,7 @@
  *   - owner 门：会话 key 与发送者本人 p2p key 不一致 → 拒绝（fail-closed）。
  * 正路：本人私聊 → 回只读报告，工作区目录取 conversations.getStatus(key).cwd（与 /status 同源）。
  *
- * 不联网：假 transport / 假 runtime；MCP 配置只放 stdio 服务，避免 HTTP 探测出网。
+ * 不联网：假 transport / 假 runtime；三道门通过之前也不能读取 MCP 会话快照。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -58,6 +58,10 @@ function makeTransport() {
 function makeConversations(cwd: string) {
   const statusCalls: string[] = [];
   const conversations = {
+    getMcpStatus: (key: string) => {
+      statusCalls.push(`mcp:${key}`);
+      return undefined;
+    },
     getStatus: (key: string) => {
       statusCalls.push(key);
       return { cwd, hasActiveRun: false, activeStopped: false };
@@ -135,7 +139,7 @@ test("正路：本人私聊 → 回只读报告，工作区取 getStatus(key).cw
       "/mcp",
     );
     assert.equal(handled, true);
-    assert.deepEqual(statusCalls, [key], "工作区目录必须来自 getStatus(key).cwd");
+    assert.deepEqual(statusCalls, [key, `mcp:${key}`], "工作区和状态必须来自同一会话");
     assert.equal(t.texts.length, 1);
     const report = t.texts[0].text;
     assert.match(report, /【MCP 状态检查】/);
@@ -147,4 +151,23 @@ test("正路：本人私聊 → 回只读报告，工作区取 getStatus(key).cw
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   }
+});
+
+test("本人私聊直读会话状态，异常时保留配置且不转发异常原文", async () => {
+  const { conversations, statusCalls } = makeConversations(homeDir);
+  const t = makeTransport();
+  const key = `p2p:${OWNER}`;
+  const deps = { conversations, getTransport: () => t.transport, hooks: {} };
+  const live = { servers: [{ name: "runtimeOnly", status: "connected", toolCount: 8 }] };
+  conversations.getMcpStatus = (k: string) => { statusCalls.push(`mcp:${k}`); return live; };
+  await handleFeishuCommand(deps as any, msg(), key, "/mcp");
+  assert.deepEqual(statusCalls, [key, `mcp:${key}`]);
+  assert.match(t.texts[0].text, /runtimeOnly .*已连接.*8 个工具/);
+  mkdirSync(join(homeDir, ".pi"), { recursive: true });
+  writeFileSync(join(homeDir, ".pi", "mcp-adapter.json"), JSON.stringify({ mcpServers: { local: { command: "x" } } }));
+  conversations.getMcpStatus = () => { throw new Error("private-stack"); };
+  await handleFeishuCommand(deps as any, msg(), key, "/mcp");
+  assert.match(t.texts[1].text, /仅配置/);
+  assert.match(t.texts[1].text, /local \[✅ 启用\]/);
+  assert.doesNotMatch(t.texts[1].text, /runtimeOnly|private-stack/);
 });

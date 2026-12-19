@@ -21,6 +21,7 @@ import { createFeishuUiContext } from "./feishu-ui-context.ts";
 import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
 import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
+import { watchSessionBus } from "./pi-mcp-status.ts";
 import type { ConversationTimeouts, NewSessionNameResolver, RuntimeModel } from "../../feishu/runtime.ts";
 import { PiSessionTools, type ActiveRun } from "./pi-session-tools.ts";
 import {
@@ -63,7 +64,7 @@ export abstract class PiSessionHost extends PiSessionTools {
   /** 会话级 pi-subagents 状态监视器与独立人数卡控制器 */
   protected readonly subagentMonitors = new Map<string, SubagentStatusMonitor>();
   protected readonly subagentCards = new Map<string, SubagentStatusCardController>();
-  private readonly sessionBuses = new Map<string, { clear?: () => void }>();
+  private readonly sessionBuses = new Map<string, ReturnType<typeof watchSessionBus>>();
   private subagentCardOps?: {
     openCard: (key: string, card: object) => Promise<string | undefined>;
     updateCard: (messageId: string, card: object) => Promise<void>;
@@ -174,6 +175,10 @@ export abstract class PiSessionHost extends PiSessionTools {
     this.state.sessions ||= {};
     this.state.models ||= {};
     this.state.workspaces ||= {};
+  }
+
+  getMcpStatus(key: string) {
+    return this.sessionBuses.get(key)?.mcpStatus();
   }
 
   getWorkspace(key: string) {
@@ -359,30 +364,29 @@ export abstract class PiSessionHost extends PiSessionTools {
     // 只认新建分支；历史会话即使从未命名，也不补写元数据。
     const newHeader = restoring ? undefined : sessionManager.getHeader();
 
-    // 每个飞书会话一个 eventBus：与同 loader 内的 pi-subagents 共用（会话间隔离）
-    const createBus = (PiSdk as unknown as { createEventBus?: () => { clear?: () => void } }).createEventBus;
-    const eventBus = typeof createBus === "function" ? createBus() : undefined;
+    // 每个飞书会话独立的 eventBus，供同一 loader 内的子代理和 MCP 共享。
+    const eventBus = PiSdk.createEventBus?.();
     this.subagentMonitors.get(key)?.dispose();
     const monitor = new SubagentStatusMonitor({
       key,
-      bus: eventBus as any,
+      bus: eventBus,
       onView: (view) => this.onSubagentView(key, view),
       log: debugLog,
     });
     this.subagentMonitors.set(key, monitor);
-    if (eventBus) this.sessionBuses.set(key, eventBus as { clear?: () => void });
     let session!: AgentSession;
     try {
     const loader = new DefaultResourceLoader({
       cwd: workspaceCwd,
       agentDir: getAgentDir(),
-      ...(eventBus ? { eventBus: eventBus as any } : {}),
+      eventBus,
       systemPromptOverride: (base) =>
         base?.trim()
           ? `${base}\n\n${FEISHU_SYSTEM_PROMPT_APPEND}`
           : FEISHU_SYSTEM_PROMPT_APPEND,
     });
 
+    if (eventBus) this.sessionBuses.set(key, watchSessionBus(eventBus, loader));
     const previousChildEnv = process.env[CHILD_SESSION_ENV];
     process.env[CHILD_SESSION_ENV] = "1";
     try {

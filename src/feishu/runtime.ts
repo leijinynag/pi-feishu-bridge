@@ -25,6 +25,22 @@ export type ConversationStatus = {
   activeStopped: boolean;
 };
 
+/** 仅保留可对外展示的状态，不把 MCP 的连接对象、地址、凭据或原始报错传到消息层。 */
+export type McpServiceStatus = {
+  name: string;
+  status: "connected" | "cached" | "not-connected" | "disabled" | "blocked" | "failed" | "needs-auth";
+  toolCount: number;
+  catalogStale?: boolean;
+  blockReason?: "untrusted" | "approval-required" | "denied";
+};
+
+export type McpSessionStatus = {
+  adapterPath?: string;
+  loadFailed?: boolean;
+  /** undefined 表示尚未收到快照，空数组则是适配器明确上报了零个服务。 */
+  servers?: readonly McpServiceStatus[];
+};
+
 /** 上下文占用信息（/status 命令使用）。 */
 export type ContextUsage = {
   tokens: number | null;
@@ -102,6 +118,9 @@ export interface ConversationRuntime {
 
   /** 供 /status 使用 */
   getStatus(key: string): ConversationStatus;
+
+  /** 只读当前 key 的已加载会话，不为状态查询启动 Pi 或连接 MCP。 */
+  getMcpStatus?(key: string): McpSessionStatus | undefined;
 
   getActualModel(key: string): Promise<string>;
 

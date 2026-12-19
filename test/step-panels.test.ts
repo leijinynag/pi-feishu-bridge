@@ -171,7 +171,8 @@ test("没插占位目标（停止按钮已不在）时退回追加到卡片末�
   }
 });
 
-test("CardKitStream 打开 stepPanels 后，tick 就会把步骤面板插到卡上", async () => {
+test("CardKitStream 打开 stepPanels 后，旧的毫秒配置也按 30 秒推送步骤面板", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const originalFetch = globalThis.fetch;
   const calls: FetchCall[] = [];
   globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
@@ -200,7 +201,11 @@ test("CardKitStream 打开 stepPanels 后，tick 就会把步骤面板插到卡�
     });
     stream.setStepPanelsSource(() => [step()]);
     await stream.startImmediately();
-    await new Promise((r) => setTimeout(r, 300));
+    t.mock.timers.tick(29_999);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(calls.some(c => c.url.endsWith("/cards/card-1/elements")), false);
+    t.mock.timers.tick(1);
+    await new Promise<void>(resolve => setImmediate(resolve));
 
     const insert = calls.find((c) => c.url.endsWith("/cards/card-1/elements"));
     assert.ok(insert, "tick 应该新增一个步骤面板");

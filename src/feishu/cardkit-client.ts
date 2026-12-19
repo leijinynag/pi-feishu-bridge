@@ -1,5 +1,6 @@
 /** 单张 CardKit 卡片的凭证、建卡与写入；所有元件和整卡更新共用一个序号。 */
 import { debugLog } from "./debug.ts";
+import { CARD_REQUEST_TIMEOUT_MS, cardWriteResult } from "./card-update-policy.ts";
 import { withRetry } from "./retry.ts";
 
 type CardKitResponse = { code: number; msg: string; data?: any };
@@ -36,6 +37,7 @@ export class CardKitClient {
     if (this.token && this.tokenExpiry > Date.now() + 60_000) return this.token!;
     const res = await fetch(`${this.baseUrl()}/open-apis/auth/v3/tenant_access_token/internal`, {
       method: "POST",
+      signal: AbortSignal.timeout(CARD_REQUEST_TIMEOUT_MS),
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ app_id: this.appId, app_secret: this.appSecret }),
     });
@@ -79,57 +81,45 @@ export class CardKitClient {
     return s.data?.message_id;
   }
 
-  /** 关闭 streaming_mode（只做一次） */
-  async stopStreaming(fullText: string): Promise<void> {
-    const t = await withRetry(() => this.getToken(), {
-      maxRetries: 3,
-      label: "feishu.cardkit.close_token",
-    });
-
-    // 收尾这一步必须重试：CardKit 卡的 header 还是「回复中」，
-    // 一次 fetch failed 就会让这张卡永远停在「回复中」，只能靠人手动忽略。
-    const settingsRes = await withRetry(() =>
-      fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}/settings`, {
-        method: "PATCH",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          settings: JSON.stringify({
-            config: {
-              streaming_mode: false,
-              summary: { content: (fullText.slice(0, 50) || "Pi").replace(/\s+/g, " ") },
-            },
-          }),
-          sequence: ++this.sequence,
-          uuid: `c_${this.cardId}_${this.sequence}`,
-        }),
-      }),
-      { maxRetries: 3, label: "feishu.cardkit.close_settings" },
-    );
-    if (!settingsRes.ok) {
-      debugLog("feishu.cardkit.settings_error", {
-        status: settingsRes.status,
-        body: (await settingsRes.text()).slice(0, 300),
-      });
+  /** 重开只尝试一次；关闭失败仍需让整卡终态有机会写入。 */
+  async setStreaming(enabled: boolean, fullText = ""): Promise<boolean> {
+    const config = enabled ? { streaming_mode: true } : {
+      streaming_mode: false,
+      summary: { content: (fullText.slice(0, 50) || "Pi").replace(/\s+/g, " ") },
+    };
+    try {
+      return await this.write("/settings", { settings: JSON.stringify({ config }) }, !enabled);
+    } catch (error) {
+      debugLog("feishu.cardkit.settings_throw", { cardId: this.cardId, enabled, error: String(error) });
+      return false;
     }
   }
 
-  async updateCard(t: string, finalCard: object) {
-    const updateRes = await withRetry(() =>
-      fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards/${this.cardId}`, {
-        method: "PUT",
-        headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          card: {
-            type: "card_json",
-            data: JSON.stringify(finalCard),
-          },
-          sequence: ++this.sequence,
-          uuid: `u_${this.cardId}_${this.sequence}`,
-        }),
-      }),
-      { maxRetries: 3, label: "feishu.cardkit.close_update" },
-    );
-    const updateJson = (await updateRes.json().catch(() => ({}))) as CardKitResponse;
-    return { updateRes, updateJson };
+  updateCard(data: string, final: boolean): Promise<boolean> {
+    return this.write("", { card: { type: "card_json", data } }, final);
+  }
+
+  /** 同卡写操作共用序号。运行快照出错等下轮；终态没有下轮，保留原有网络重试。 */
+  private async write(path: "" | "/settings", payload: object, final: boolean): Promise<boolean> {
+    const cardId = this.cardId;
+    if (!cardId) return false;
+    const operation = path ? "settings" : "update";
+    const send = async () => {
+      const token = await this.getToken();
+      const sequence = this.nextSequence();
+      const res = await fetch(`${this.baseUrl()}/open-apis/cardkit/v1/cards/${cardId}${path}`, {
+        method: path ? "PATCH" : "PUT",
+        signal: AbortSignal.timeout(CARD_REQUEST_TIMEOUT_MS),
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, sequence, uuid: `${operation}_${cardId}_${sequence}` }),
+      });
+      const result = await res.json().catch(() => ({})) as CardKitResponse;
+      if (cardWriteResult(res, result?.code) === "ok") return true;
+      debugLog(`feishu.cardkit.${operation}_error`, {
+        cardId, sequence, final, status: res.status, code: result?.code, msg: result?.msg,
+      });
+      return false;
+    };
+    return final ? withRetry(send, { maxRetries: 3, label: `feishu.cardkit.close_${operation}` }) : send();
   }
 }

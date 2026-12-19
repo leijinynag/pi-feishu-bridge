@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, rmSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { CARD_UPDATE_INTERVAL_MS, cardUpdateInterval } from "./card-update-policy.ts";
 import { parseGroupKeywords } from "./group-trigger.ts";
 import { instanceWebhookPort, LEGACY_GLOBAL_ROOT_DIR, normalizeDir, OWNER_WORKSPACE_FILE, readOwnerWorkspaceAt, resolveRootDir } from "./instance.ts";
 import { applyRuntimeOverrides, getRuntimeOverrides, setRuntimeOverridesPath } from "./runtime-config.ts";
@@ -153,7 +154,7 @@ export const DEFAULT_CONFIG: Pick<
   // CardKit 客户端逐字打印
   streamPrintFrequencyMs: 50,
   streamPrintStep: 1,
-  streamPushIntervalMs: 120,
+  streamPushIntervalMs: CARD_UPDATE_INTERVAL_MS,
   // 兼容旧 message.patch 参数（CardKit 路径基本忽略）
   streamFlushMs: 350,
   streamFirstFlushMs: 50,
@@ -321,7 +322,7 @@ function applyRuntimeDefaults(cfg: FeishuConfig): FeishuConfig {
         : DEFAULT_CONFIG.subagentStatusCard,
     streamPrintFrequencyMs: cfg.streamPrintFrequencyMs ?? DEFAULT_CONFIG.streamPrintFrequencyMs,
     streamPrintStep: cfg.streamPrintStep ?? DEFAULT_CONFIG.streamPrintStep,
-    streamPushIntervalMs: cfg.streamPushIntervalMs ?? DEFAULT_CONFIG.streamPushIntervalMs,
+    streamPushIntervalMs: cardUpdateInterval(cfg.streamPushIntervalMs),
     streamFlushMs: cfg.streamFlushMs ?? DEFAULT_CONFIG.streamFlushMs,
     streamFirstFlushMs: cfg.streamFirstFlushMs ?? DEFAULT_CONFIG.streamFirstFlushMs,
     streamMinChars: cfg.streamMinChars ?? DEFAULT_CONFIG.streamMinChars,
@@ -379,7 +380,7 @@ export function loadBaseConfig(): FeishuConfig | undefined {
       subagentStatusCard: parseSubagentStatusCard(env("SUBAGENT_STATUS_CARD")),
       streamPrintFrequencyMs: parsePositiveInt(env("STREAM_PRINT_FREQUENCY_MS"), DEFAULT_CONFIG.streamPrintFrequencyMs!),
       streamPrintStep: parsePositiveInt(env("STREAM_PRINT_STEP"), DEFAULT_CONFIG.streamPrintStep!),
-      streamPushIntervalMs: parsePositiveInt(env("STREAM_PUSH_INTERVAL_MS"), DEFAULT_CONFIG.streamPushIntervalMs!),
+      streamPushIntervalMs: cardUpdateInterval(Number(env("STREAM_PUSH_INTERVAL_MS"))),
       streamFlushMs: parsePositiveInt(env("STREAM_FLUSH_MS"), DEFAULT_CONFIG.streamFlushMs!),
       streamFirstFlushMs: parsePositiveInt(env("STREAM_FIRST_FLUSH_MS"), DEFAULT_CONFIG.streamFirstFlushMs!),
       streamMinChars: parsePositiveInt(env("STREAM_MIN_CHARS"), DEFAULT_CONFIG.streamMinChars!),

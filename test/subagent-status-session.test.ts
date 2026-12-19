@@ -49,7 +49,7 @@ test("真实两路 workflow 轨迹：主回复尚未结束就发到对应话题�
   async function step(...states: string[]) {
     widget([{ ...root, children: states.map((state, i) => ({ id: `lane-${i}`, agent: "scout", kind: "step", state })) }]);
     await flush();
-    t.mock.timers.tick(2000);
+    t.mock.timers.tick(30_000);
     await flush();
     return updates.at(-1)!;
   }
@@ -101,6 +101,9 @@ test("异步回执早于首帧：不把工具返回当完成，断流不报成�
   assert.equal(updates.length, 0);
   widget([{ id: "bg", state: "running", kind: "subagent" }]);
   await flush();
+  assert.equal(updates.length, 0);
+  t.mock.timers.tick(30_000);
+  await flush();
   assert.match(updates.at(-1)!, /1 个运行中/);
   widget([]);
   await flush();
@@ -129,7 +132,7 @@ test("独立卡关闭时保留原回复事件；会话替换后旧监视器不�
   assert.equal(opened.length, 0);
 });
 
-test("两路 workflow 的 28 毫秒突发变化：无需等下一次事件，首秒已显示 2 人", async t => {
+test("两路 workflow 的突发变化：首卡立即显示，30 秒只补最后人数，结束立即显示峰值", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
   const { runtime, key, opened, updates, send, widget, flush } = harness();
   const frame = (...states: string[]) => widget([{ id: "flow", kind: "workflow", state: "running",
@@ -147,12 +150,21 @@ test("两路 workflow 的 28 毫秒突发变化：无需等下一次事件，首
   t.mock.timers.tick(6);
   frame("running", "running");
   await flush();
-  t.mock.timers.tick(734);
+  t.mock.timers.tick(29_999 - 266);
   await flush();
-  assert.match(updates.at(-1)!, /2 个运行中/);
   assert.equal(opened.length, 1);
+  assert.equal(updates.length, 0);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(updates.length, 1);
+  assert.match(updates.at(-1)!, /2 个运行中/);
+  frame("running", "complete");
   widget([]);
   await flush();
+  assert.match(updates.at(-1)!, /已结束.*峰值.*2 个/);
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(updates.length, 2);
   runtime.disposeSubagentSession(key);
 });
 

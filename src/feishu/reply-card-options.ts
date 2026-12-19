@@ -8,6 +8,7 @@
  * runtime 配置可由飞书 `/config` 或 Pi `/feishu progress` 热更新。
  */
 import { loadConfig, runtimeEnv } from "./config.ts";
+import { cardUpdateInterval } from "./card-update-policy.ts";
 
 export type ReplyCardStreamOptions = {
   enabled?: boolean;
@@ -15,7 +16,7 @@ export type ReplyCardStreamOptions = {
   printFrequencyMs?: number;
   /** CardKit 每次打印字符数（默认 1） */
   printStep?: number;
-  /** 服务端推送 fullText 到 CardKit 的间隔 ms（默认 120） */
+  /** 运行中正文、人数与进度的合并推送间隔，默认且最短 30 秒（单位 ms） */
   pushIntervalMs?: number;
   /** 工具过程展示档位（默认取配置，配置缺省 steps） */
   progressMode?: "off" | "steps" | "smart" | "action" | "timeout";
@@ -43,12 +44,10 @@ export function resolveStreamOptions(override?: ReplyCardStreamOptions) {
         ?? cfg?.streamPrintStep
         ?? 1,
     ),
-    pushIntervalMs: Math.max(
-      50,
+    pushIntervalMs: cardUpdateInterval(
       override?.pushIntervalMs
         ?? parseEnvInt("FEISHU_STREAM_PUSH_INTERVAL_MS")
-        ?? cfg?.streamPushIntervalMs
-        ?? 120,
+        ?? cfg?.streamPushIntervalMs,
     ),
     // 默认 off：不展示工具过程；想看过程用 /config progressMode <steps|smart|action|timeout> 打开
     progressMode: override?.progressMode ?? cfg?.progressMode ?? "off",

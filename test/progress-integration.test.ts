@@ -117,7 +117,7 @@ test("清单单独走 elements/progress/content，且 sequence 与正文共享�
       title: "执行过程（正在执行 bash）",
       body: "✅ bash  npm test · 1.2s",
     }));
-    // 直接驱动一次 tick：不依赖 120ms 定时器，测试更稳
+    // 直接驱动一次 tick，不依赖实际定时器。
     await (stream as any).tick();
 
     const progressPut = calls.find((c) => c.url.includes("/elements/progress/content"));

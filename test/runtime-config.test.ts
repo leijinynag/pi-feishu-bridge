@@ -56,6 +56,9 @@ test("parseRuntimeConfigValue for keywords / bool / enum / number", () => {
   assert.deepEqual(parseRuntimeConfigValue("language", "en"), { ok: true, value: "en" });
   assert.deepEqual(parseRuntimeConfigValue("streamPrintStep", "3"), { ok: true, value: 3 });
   assert.equal(parseRuntimeConfigValue("streamPrintStep", "0").ok, false);
+  assert.equal(parseRuntimeConfigValue("streamPushIntervalMs", "29999").ok, false);
+  assert.deepEqual(parseRuntimeConfigValue("streamPushIntervalMs", "30000"), { ok: true, value: 30000 });
+  assert.equal(parseRuntimeConfigValue("streamPushIntervalMs", "2147483648").ok, false);
   assert.equal(parseRuntimeConfigValue("appId", "x").ok, false);
 });
 
@@ -114,6 +117,7 @@ test("formatRuntimeConfig shows effective values", () => {
   assert.match(text, /groupAlsoOnReply:\s*true/);
   assert.match(text, /ignoreBotMessages:\s*false/);
   assert.match(text, /streamingReply:\s*false/);
+  assert.match(text, /streamPushIntervalMs:\s*30000/);
   assert.doesNotMatch(text, /appSecret/);
 });
 

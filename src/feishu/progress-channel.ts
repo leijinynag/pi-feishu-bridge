@@ -10,6 +10,7 @@
  * 「进度怎么发」的元件定位、去重、节流都在这里。
  */
 import { debugLog } from "./debug.ts";
+import { CARD_REQUEST_TIMEOUT_MS, cardWriteResult, type CardWriteResult } from "./card-update-policy.ts";
 import { buildStepPanel } from "./card-builder.ts";
 import type { ProgressStepDetail } from "./progress-note.ts";
 
@@ -63,12 +64,20 @@ export class ProgressChannel {
     }
   }
 
+  /** 重开后需要把刚才成功过的字段也补齐。 */
+  invalidate() {
+    this.body.invalidate();
+    this.lastTitle = null;
+  }
+
   /** 推送最新快照；内容与标题各走一条接口，各自去重 */
-  async tick(flush = false): Promise<void> {
-    if (!this.deps.enabled || !this.deps.cardId()) return;
+  async tick(flush = false): Promise<CardWriteResult> {
+    if (!this.deps.enabled || !this.deps.cardId()) return "ok";
     const snap = this.snapshot();
-    await this.body.put(snap.body, flush);
-    await this.patchTitle(snap.title);
+    const result = await this.body.put(snap.body, flush);
+    if (result === "expired") return result;
+    const title = await this.patchTitle(snap.title);
+    return title === "ok" ? result : title;
   }
 
   /**
@@ -83,12 +92,12 @@ export class ProgressChannel {
    * 改折叠面板标题。
    * 注意 `partial_element` 是 **JSON 字符串**（官方文档示例未转义，直接传对象会报错）。
    */
-  private async patchTitle(title: string) {
-    if (!this.deps.collapsed) return; // 没折叠面板就没标题可改
+  private async patchTitle(title: string): Promise<CardWriteResult> {
+    if (!this.deps.collapsed) return "ok"; // 没折叠面板就没标题可改
     const content = title.trim();
-    if (!content || content === this.lastTitle) return;
+    if (!content || content === this.lastTitle) return "ok";
     const cardId = this.deps.cardId();
-    if (!cardId) return;
+    if (!cardId) return "ok";
     try {
       const token = await this.deps.getToken();
       const seq = this.deps.nextSequence();
@@ -96,6 +105,7 @@ export class ProgressChannel {
         `${this.deps.baseUrl()}/open-apis/cardkit/v1/cards/${cardId}/elements/progress_panel`,
         {
           method: "PATCH",
+          signal: AbortSignal.timeout(CARD_REQUEST_TIMEOUT_MS),
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({
             partial_element: JSON.stringify({
@@ -106,25 +116,28 @@ export class ProgressChannel {
           }),
         },
       );
-      if (!res.ok) {
+      const result = await res.json() as { code?: number };
+      const outcome = cardWriteResult(res, result?.code);
+      if (outcome !== "ok") {
         debugLog("feishu.cardkit.progress_title_error", {
-          seq,
-          status: res.status,
-          body: (await res.text()).slice(0, 200),
+          cardId, seq, status: res.status, code: result?.code,
         });
-        return;
+        return outcome;
       }
       this.lastTitle = content;
+      return "ok";
     } catch (e) {
       debugLog("feishu.cardkit.progress_title_throw", {
+        cardId,
         error: e instanceof Error ? e.message : String(e),
       });
+      return "failed";
     }
   }
 }
 
 /**
- * 顶部状态栏与折叠清单各用一个文本通道。只缓存飞书已确认的内容，
+ * 正文、顶部状态栏与折叠清单各用一个文本通道。只缓存飞书已确认的内容，
  * 同一元件最多一个在途请求；慢网络时下一次 tick 取最新状态，不排队重播旧帧。
  */
 export class ElementTextChannel {
@@ -132,7 +145,7 @@ export class ElementTextChannel {
   private readonly elementId: string;
   private source: (() => string) | undefined;
   private last: string | null = null;
-  private inFlight?: Promise<void>;
+  private inFlight?: Promise<CardWriteResult>;
   private retryAt = 0;
 
   constructor(deps: ProgressChannelDeps, elementId: string) {
@@ -158,30 +171,37 @@ export class ElementTextChannel {
     }
   }
 
-  async tick(): Promise<void> {
-    if (!this.deps.enabled || !this.deps.cardId()) return;
-    await this.put(this.snapshot());
+  invalidate() {
+    this.last = null;
+    this.retryAt = 0;
+  }
+
+  tick(): Promise<CardWriteResult> {
+    return this.put(this.snapshot());
   }
 
   async flush(): Promise<void> {
     await this.put(this.snapshot(), true);
   }
 
-  async put(text: string, flush = false) {
-    if (!this.deps.enabled) return;
+  async put(text: string, flush = false): Promise<CardWriteResult> {
+    if (!this.deps.enabled) return "ok";
     if (flush && this.inFlight) await this.inFlight;
-    if (this.inFlight || (!flush && Date.now() < this.retryAt)) return;
-    const content = text.trim() || " "; // 飞书不接受空内容，空横幅用一个空格占位
+    if (this.inFlight || (!flush && Date.now() < this.retryAt)) return "ok";
+    // 正文保留 Markdown 缩进，首段未到时保留「正在回复…」；空横幅用空格清除。
+    if (this.elementId === "content" && !text) return "ok";
+    const content = this.elementId === "content" ? text : text.trim() || " ";
     const cardId = this.deps.cardId();
-    if (!cardId || content === this.last) return;
+    if (!cardId || content === this.last) return "ok";
     this.inFlight = this.write(cardId, content).finally(() => {
       this.inFlight = undefined;
     });
-    await this.inFlight;
+    return this.inFlight;
   }
 
-  private async write(cardId: string, content: string) {
+  private async write(cardId: string, content: string): Promise<CardWriteResult> {
     const channel = this.elementId === "progress" ? "progress" : "element";
+    let outcome: CardWriteResult = "failed";
     try {
       const token = await this.deps.getToken();
       const seq = this.deps.nextSequence();
@@ -189,28 +209,31 @@ export class ElementTextChannel {
         `${this.deps.baseUrl()}/open-apis/cardkit/v1/cards/${cardId}/elements/${this.elementId}/content`,
         {
           method: "PUT",
+          signal: AbortSignal.timeout(CARD_REQUEST_TIMEOUT_MS),
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ content, sequence: seq, uuid: `${cardId}_${this.elementId}_${seq}` }),
         },
       );
       // CardKit 业务错误也会返回 HTTP 200；误记为成功会让稳定的人数长期停在上一帧。
       const result = await res.json() as { code?: number };
-      if (res.ok && result.code === 0) {
+      outcome = cardWriteResult(res, result?.code);
+      if (outcome === "ok") {
         this.last = content;
         this.retryAt = 0;
-        return;
+        return outcome;
       }
       debugLog(`feishu.cardkit.${channel}_error`, {
-        elementId: this.elementId, seq, status: res.status, code: result.code,
+        cardId, elementId: this.elementId, seq, status: res.status, code: result?.code,
       });
     } catch (e) {
       debugLog(`feishu.cardkit.${channel}_throw`, {
-        elementId: this.elementId,
+        cardId, elementId: this.elementId,
         error: e instanceof Error ? e.message : String(e),
       });
     }
     this.last = null;
     this.retryAt = Date.now() + 1_000;
+    return outcome;
   }
 }
 
@@ -333,6 +356,7 @@ export class StepPanelsChannel {
         `${this.deps.baseUrl()}/open-apis/cardkit/v1/cards/${path}`,
         {
           method,
+          signal: AbortSignal.timeout(CARD_REQUEST_TIMEOUT_MS),
           headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ ...payload, sequence: seq, uuid: `${cardId}_${elementId}_${seq}` }),
         },

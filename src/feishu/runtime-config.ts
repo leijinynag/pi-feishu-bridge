@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { dirname, join } from "node:path";
 import { parseGroupKeywords } from "./group-trigger.ts";
 import { resolveRootDir } from "./instance.ts";
+import { CARD_UPDATE_INTERVAL_MS, cardUpdateInterval } from "./card-update-policy.ts";
 
 /** 运行时可改配置白名单（不含密钥/连接通道） */
 export const RUNTIME_CONFIG_KEYS = [
@@ -135,9 +136,15 @@ export function parseRuntimeConfigValue(key: string, raw: string): ParseResult {
       if (!text) return { ok: false, error: "reactEmoji 不能为空" };
       return { ok: true, value: text };
     }
-    case "streamPrintFrequencyMs":
-    case "streamPrintStep":
     case "streamPushIntervalMs": {
+      const n = Number(text);
+      if (n !== cardUpdateInterval(n)) {
+        return { ok: false, error: `${key} 必须是 ${CARD_UPDATE_INTERVAL_MS} 到 2147483647 之间的整数（毫秒）` };
+      }
+      return { ok: true, value: n };
+    }
+    case "streamPrintFrequencyMs":
+    case "streamPrintStep": {
       const n = Number.parseInt(text, 10);
       if (!Number.isFinite(n) || n <= 0) {
         return { ok: false, error: `${key} 必须是正整数` };
@@ -201,6 +208,8 @@ export function applyRuntimeOverrides<T extends RuntimeConfigView>(
     if (value === undefined) continue;
     if (key === "groupKeywords") {
       (next as any).groupKeywords = parseGroupKeywords(value);
+    } else if (key === "streamPushIntervalMs") {
+      next.streamPushIntervalMs = cardUpdateInterval(value);
     } else {
       (next as any)[key] = value;
     }
@@ -280,7 +289,7 @@ export function formatRuntimeConfig(cfg: RuntimeConfigView, overrides?: RuntimeO
     `streamingReply: ${cfg.streamingReply !== false}${mark("streamingReply")}`,
     `streamPrintFrequencyMs: ${cfg.streamPrintFrequencyMs ?? ""}${mark("streamPrintFrequencyMs")}`,
     `streamPrintStep: ${cfg.streamPrintStep ?? ""}${mark("streamPrintStep")}`,
-    `streamPushIntervalMs: ${cfg.streamPushIntervalMs ?? ""}${mark("streamPushIntervalMs")}`,
+    `streamPushIntervalMs: ${cardUpdateInterval(cfg.streamPushIntervalMs)}${mark("streamPushIntervalMs")}`,
     `messageDelivery: ${cfg.messageDelivery ?? "queue"}${mark("messageDelivery")}`,
     `subagentStatusCard: ${cfg.subagentStatusCard ?? "auto"}${mark("subagentStatusCard")}`,
     `progressMode: ${cfg.progressMode ?? "off"}${mark("progressMode")}`,

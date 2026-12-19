@@ -3,6 +3,7 @@
  * 批次边界和峰值在收事件时确定，不等飞书返回消息 ID；网络操作按顺序消费各自的批次。
  */
 import { randomUUID } from "node:crypto";
+import { CARD_UPDATE_INTERVAL_MS } from "./card-update-policy.ts";
 import { debugLog } from "./debug.ts";
 import { registerLiveCard, unregisterLiveCard, type LiveCardSink } from "./live-cards.ts";
 import {
@@ -48,7 +49,7 @@ export class SubagentStatusCardController implements LiveCardSink {
     this.ops = ops;
     this.now = ops.now ?? Date.now;
     this.log = ops.log ?? debugLog;
-    this.throttleMs = ops.throttleMs ?? 600;
+    this.throttleMs = ops.throttleMs ?? CARD_UPDATE_INTERVAL_MS;
   }
 
   get cardMessageId() { return this.batch?.messageId; }
@@ -139,8 +140,8 @@ export class SubagentStatusCardController implements LiveCardSink {
         }
         batch.lastRendered = rendered;
         batch.retries = 0;
-        // 从「正在派发」切到首个真实人数不额外等待节流窗口。
-        batch.nextPushAt = this.now() + (opening && !view.activeCount ? 0 : this.throttleMs);
+        // 派发首卡也算一帧；窗口内只攒最新人数，峰值仍逐事件统计，终态不走这里。
+        batch.nextPushAt = this.now() + this.throttleMs;
         this.log(opening ? "feishu.subagent.card_opened" : "feishu.subagent.card_updated", {
           key: this.runId, messageId: batch.messageId, running: countRunning(view), queued: view.activeCount - countRunning(view),
         });

@@ -94,7 +94,7 @@ export type FeishuConfig = {
   streamPrintFrequencyMs?: number;
   /** CardKit 每次打印字符数（默认 1） */
   streamPrintStep?: number;
-  /** 服务端推送 fullText 到 CardKit 的间隔 ms（默认 120） */
+  /** 运行中主卡合并推送间隔（毫秒，默认且最短 30 秒） */
   streamPushIntervalMs?: number;
   /**
    * 工具执行过程展示档位（默认 off）。

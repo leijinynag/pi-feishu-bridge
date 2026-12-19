@@ -8,6 +8,7 @@ import { loadConfig } from "./config.ts";
 import { conversationKey, buildPromptWithQuote, parseMessageInput, stripRerunMarker, topicRootOf } from "./messages.ts";
 import { buildPrompt } from "./message-prompt.ts";
 import { resolveUserName } from "./user-name.ts";
+import { resolveFeishuSessionName } from "./session-name.ts";
 import { ReplyCard, resolveCardTarget } from "./reply-card.ts";
 import type { FeishuBridgeStore } from "./bridge-store.ts";
 import type { FeishuTransport } from "./transport.ts";
@@ -40,6 +41,9 @@ export class FeishuMessageHandler {
     this.getTransport = getTransport;
     this.bridgeStore = bridgeStore;
     this.hooks = hooks ?? {};
+    // 连接可能尚未启动或已重连，查群信息时再取当前 transport。
+    conversations.setNewSessionNameResolver?.((key, createdAt) =>
+      resolveFeishuSessionName(key, createdAt, getTransport()));
   }
 
   reset() {

@@ -72,12 +72,17 @@ export type ConversationTimeouts = {
   promptTimeoutSec?: number;
 };
 
+/** 只在真正创建会话时解析标题，时间由运行时提供，不用消息到达时间。 */
+export type NewSessionNameResolver = (key: string, createdAt: string) => Promise<string | undefined>;
+
 /**
  * 飞书消息处理器与卡片回调依赖的 Runtime 能力面。
  * 一个飞书会话 key 对应一个 Runtime 内部会话；
  * key 之外的内部状态（会话句柄、模型、工作区）由实现自行管理。
  */
 export interface ConversationRuntime {
+  setNewSessionNameResolver?(resolver: NewSessionNameResolver): void;
+
   prompt(
     key: string,
     userText: string,

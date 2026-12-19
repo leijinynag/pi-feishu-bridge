@@ -21,7 +21,7 @@ import { createFeishuUiContext } from "./feishu-ui-context.ts";
 import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
 import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
-import type { ConversationTimeouts, RuntimeModel } from "../../feishu/runtime.ts";
+import type { ConversationTimeouts, NewSessionNameResolver, RuntimeModel } from "../../feishu/runtime.ts";
 import { PiSessionTools, type ActiveRun } from "./pi-session-tools.ts";
 import {
   createModelRuntimeAdapter,
@@ -47,6 +47,7 @@ export abstract class PiSessionHost extends PiSessionTools {
   private readonly sessionFileStats = new Map<string, { mtimeMs: number; size: number }>();
   protected readonly queues = new Map<string, Promise<void>>();
   private modelRuntimePromise: Promise<ModelRuntimeAdapter> | undefined;
+  private newSessionNameResolver?: NewSessionNameResolver;
   protected state: FeishuState;
   protected readonly cwd: string;
   protected readonly bridge?: FeishuBridgeRuntime;
@@ -67,6 +68,10 @@ export abstract class PiSessionHost extends PiSessionTools {
     openCard: (key: string, card: object) => Promise<string | undefined>;
     updateCard: (messageId: string, card: object) => Promise<void>;
   };
+
+  setNewSessionNameResolver(resolver: NewSessionNameResolver) {
+    this.newSessionNameResolver = resolver;
+  }
 
   /** 由适配器注入「外部唤醒轮」的开卡能力：异步子 agent 跑完后把结果推成一张流式卡片 */
   setExternalCardOpener(opener: ExternalCardOpener) {
@@ -347,9 +352,12 @@ export abstract class PiSessionHost extends PiSessionTools {
     const model = selected
       ? modelRuntime.getModel(selected.provider, selected.id)
       : await this.resolveInheritedModel(key);
-    const sessionManager = existingFile && existsSync(existingFile)
+    const restoring = existingFile && existsSync(existingFile);
+    const sessionManager = restoring
       ? SessionManager.open(existingFile, undefined, workspaceCwd)
       : SessionManager.create(workspaceCwd);
+    // 只认新建分支；历史会话即使从未命名，也不补写元数据。
+    const newHeader = restoring ? undefined : sessionManager.getHeader();
 
     // 每个飞书会话一个 eventBus：与同 loader 内的 pi-subagents 共用（会话间隔离）
     const createBus = (PiSdk as unknown as { createEventBus?: () => { clear?: () => void } }).createEventBus;
@@ -423,6 +431,19 @@ export abstract class PiSessionHost extends PiSessionTools {
       if (this.subagentMonitors.get(key) === monitor) this.disposeSubagentSession(key);
       else monitor.dispose();
       throw error;
+    }
+    if (newHeader && this.newSessionNameResolver && !session.sessionName) {
+      try {
+        const name = await this.newSessionNameResolver(key, newHeader.timestamp);
+        // 查询期间扩展可能已切换会话或命名，已有名称始终优先。
+        if (name && session.sessionId === newHeader.id && !session.sessionName) {
+          session.setSessionName(name);
+        }
+      } catch (error) {
+        debugLog("feishu.pi.session_name_failed", {
+          sessionId: newHeader.id, error: error instanceof Error ? error.name : "unknown",
+        });
+      }
     }
     this.bridge?.attachSession(key, session.sessionId);
     // 会话级长期订阅：保证 text_delta 在 prompt 期间一定能收到

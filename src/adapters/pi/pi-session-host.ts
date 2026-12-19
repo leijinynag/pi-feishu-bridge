@@ -1,0 +1,468 @@
+/** 每个飞书会话独立加载 Pi、管理模型及订阅；会话替换时一起释放。 */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import * as PiSdk from "@earendil-works/pi-coding-agent";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  getAgentDir,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import type { FeishuBridgeRuntime } from "../../feishu/bridge-runtime.ts";
+import { CHILD_SESSION_ENV, ensureRoot, loadConfig, readJson, STATE_PATH, writeJson } from "../../feishu/config.ts";
+import { debugLog } from "../../feishu/debug.ts";
+import { ExternalCardController, type ExternalCardOpener } from "../../feishu/external-card.ts";
+import { FEISHU_SYSTEM_PROMPT_APPEND } from "./feishu-system-prompt.ts";
+import type { FeishuState } from "../../feishu/types.ts";
+import type { FeishuUiNotifyPayload } from "../../feishu/ui-notify.ts";
+import { ensureWorkspaceExists } from "../../feishu/workspace.ts";
+import { createFeishuUiContext } from "./feishu-ui-context.ts";
+import { type SubagentStatusView } from "../../feishu/subagent-status.ts";
+import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
+import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
+import type { ConversationTimeouts, RuntimeModel } from "../../feishu/runtime.ts";
+import { PiSessionTools } from "./pi-session-tools.ts";
+import {
+  createModelRuntimeAdapter,
+  extractAssistantTextDelta,
+  extractLastAssistantText,
+  handlePiMessageEnd,
+  toRuntimeModel,
+  type ModelRuntimeAdapter,
+} from "./pi-session-sdk.ts";
+
+/**
+ * 话题会话 key 的父级（群主会话）key：`group:<chat>:thread:<id>` → `group:<chat>`。
+ * 非话题 key（群主会话 / p2p）返回 undefined。
+ */
+export function parentConversationKey(key: string): string | undefined {
+  const idx = key.indexOf(":thread:");
+  return idx > 0 ? key.slice(0, idx) : undefined;
+}
+
+export abstract class PiSessionHost extends PiSessionTools {
+  abstract pushUiNotify(payload: FeishuUiNotifyPayload | string): void;
+  protected readonly sessions = new Map<string, Promise<AgentSession>>();
+  private readonly sessionFileStats = new Map<string, { mtimeMs: number; size: number }>();
+  protected readonly queues = new Map<string, Promise<void>>();
+  private modelRuntimePromise: Promise<ModelRuntimeAdapter> | undefined;
+  private defaultProvider: string | undefined;
+  private defaultModelId: string | undefined;
+  protected state: FeishuState;
+  protected readonly cwd: string;
+  protected readonly bridge?: FeishuBridgeRuntime;
+  protected readonly timeouts: ConversationTimeouts;
+  /**
+   * 外部唤醒轮的兜底卡能力，由适配器注入（需要飞书连接与路由）。
+   * 异步子 agent 完成 / 后台任务回传会唤醒会话再跑一轮，那一轮没有 prompt 调用方，
+   * 没有这个能力时它的输出会被静默丢弃，用户收不到任何通知。
+   */
+  private externalCardOpener?: ExternalCardOpener;
+  /** 外部唤醒轮的轮次追踪与卡片驱动（纯逻辑，可单测；开卡动作走上面注入的能力） */
+  protected readonly externalCards = new ExternalCardController(() => this.externalCardOpener, { log: debugLog });
+  /** 会话级 pi-subagents 状态监视器与「后台子任务」状态卡控制器 */
+  protected readonly subagentMonitors = new Map<string, SubagentStatusMonitor>();
+  protected readonly subagentCards = new Map<string, SubagentStatusCardController>();
+  private readonly sessionBuses = new Map<string, { clear?: () => void }>();
+  private subagentCardOps?: {
+    openCard: (key: string, card: object) => Promise<string | undefined>;
+    updateCard: (messageId: string, card: object) => Promise<void>;
+  };
+
+  /** 由适配器注入「外部唤醒轮」的开卡能力：异步子 agent 跑完后把结果推成一张流式卡片 */
+  setExternalCardOpener(opener: ExternalCardOpener) {
+    this.externalCardOpener = opener;
+  }
+
+  /** 由适配器注入「后台子任务」状态卡的发送/更新能力（飞书连接就绪后调用） */
+  setSubagentStatusCardOps(ops: {
+    openCard: (key: string, card: object) => Promise<string | undefined>;
+    updateCard: (messageId: string, card: object) => Promise<void>;
+  }) {
+    this.subagentCardOps = ops;
+  }
+
+  private onSubagentView(key: string, view: SubagentStatusView) {
+    this.subagentCards.get(key)?.setView(view);
+  }
+
+  private ensureSubagentCard(key: string): SubagentStatusCardController | undefined {
+    if (!this.subagentCardOps) return undefined;
+    let controller = this.subagentCards.get(key);
+    if (!controller) {
+      const ops = this.subagentCardOps;
+      controller = new SubagentStatusCardController({
+        openCard: (card) => ops.openCard(key, card),
+        updateCard: (messageId, card) => ops.updateCard(messageId, card),
+        isEnabled: () => loadConfig()?.subagentStatusCard !== "off",
+        log: debugLog,
+      });
+      this.subagentCards.set(key, controller);
+    }
+    return controller;
+  }
+
+  protected afterSubagentTurn(key: string) {
+    if (!this.subagentCardOps) return;
+    const view = this.subagentMonitors.get(key)?.getView()
+      ?? { active: [], activeCount: 0, totalRuns: 0, hasFailure: false };
+    if (view.activeCount === 0 && !this.subagentCards.has(key)) return;
+    this.ensureSubagentCard(key)?.afterTurn(view);
+  }
+
+  /** 集中清理某会话的 session / eventBus / monitor / 状态卡控制器 */
+  private disposeSubagentSession(key: string) {
+    this.subagentMonitors.get(key)?.dispose();
+    this.subagentMonitors.delete(key);
+    this.subagentCards.get(key)?.dispose();
+    this.subagentCards.delete(key);
+    const bus = this.sessionBuses.get(key);
+    this.sessionBuses.delete(key);
+    try {
+      bus?.clear?.();
+    } catch {}
+  }
+
+  protected async disposeSessionAsync(key: string) {
+    const cached = this.sessions.get(key);
+    if (cached) {
+      try {
+        (await cached).dispose();
+      } catch {}
+    }
+    this.sessions.delete(key);
+    this.disposeSubagentSession(key);
+    this.sessionFileStats.delete(key);
+  }
+
+  constructor(
+    cwd: string,
+    bridge?: FeishuBridgeRuntime,
+    timeouts: ConversationTimeouts = {},
+  ) {
+    super();
+    this.cwd = cwd;
+    this.bridge = bridge;
+    this.timeouts = timeouts;
+    ensureRoot();
+    this.state = readJson<FeishuState>(STATE_PATH, { sessions: {} });
+    this.state.sessions ||= {};
+    this.state.models ||= {};
+    this.state.workspaces ||= {};
+    this.loadSettingsDefault();
+  }
+
+  /**
+   * Read default model for fallback in getSelectedModel.
+   * 默认链与本地 `pi` 一致：项目 `<cwd>/.pi/settings.json` → agent 全局 settings.json。
+   */
+  private loadSettingsDefault() {
+    for (const settingsPath of [
+      join(this.cwd, ".pi", "settings.json"),
+      join(getAgentDir(), "settings.json"),
+    ]) {
+      try {
+        const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+        if (settings.defaultProvider && settings.defaultModel) {
+          this.defaultProvider = settings.defaultProvider;
+          this.defaultModelId = settings.defaultModel;
+          return;
+        }
+      } catch {}
+    }
+  }
+
+  getWorkspace(key: string) {
+    return this.state.workspaces?.[key] || this.cwd;
+  }
+
+  async getAvailableModels(): Promise<RuntimeModel[]> {
+    const modelRuntime = await this.getModelRuntime();
+    const available = await modelRuntime.getAvailable();
+    return [...available]
+      .map(toRuntimeModel)
+      .sort((a, b) => {
+        const providerCmp = a.provider.localeCompare(b.provider);
+        if (providerCmp !== 0) return providerCmp;
+        return a.id.localeCompare(b.id);
+      });
+  }
+
+  async getSelectedModel(key: string): Promise<RuntimeModel | undefined> {
+    const native = await this.getSelectedNativeModel(key);
+    return native ? toRuntimeModel(native) : undefined;
+  }
+
+  /** 解析某个 key 明确生效的模型：覆盖表 → 该 key 已加载会话的实际模型。不回落默认。 */
+  private async resolveExplicitModel(key: string) {
+    const modelRuntime = await this.getModelRuntime();
+    const selected = this.state.models?.[key];
+    if (selected) {
+      const model = modelRuntime.getModel(selected.provider, selected.id);
+      if (model && modelRuntime.hasConfiguredAuth(model)) return model;
+    }
+    const cached = this.sessions.get(key);
+    if (cached) {
+      return (await cached).model;
+    }
+    return undefined;
+  }
+
+  /**
+   * 话题会话（引用回复产生的 `:thread:` key）继承所在群主会话的模型。
+   * 群里用 /model 切过模型后，引用消息新开的话题会话不会再回落到默认模型
+   * （2026-12-16 黄智样：BD 群话题回复变成 deepseek）。
+   */
+  private async resolveInheritedModel(key: string) {
+    const parentKey = parentConversationKey(key);
+    if (!parentKey) return undefined;
+    return this.resolveExplicitModel(parentKey);
+  }
+
+  /** 内部使用的原生 Pi 模型（不跨出本适配器）。 */
+  private async getSelectedNativeModel(key: string) {
+    const modelRuntime = await this.getModelRuntime();
+    const own = await this.resolveExplicitModel(key);
+    if (own) return own;
+    // 话题会话没有自己的模型设置时，继承群主会话的模型，再回落设置默认
+    const inherited = await this.resolveInheritedModel(key);
+    if (inherited) return inherited;
+    // Check settings default model before falling back to first available
+    if (this.defaultProvider && this.defaultModelId) {
+      const defaultModel = modelRuntime.getModel(this.defaultProvider, this.defaultModelId);
+      if (defaultModel && modelRuntime.hasConfiguredAuth(defaultModel)) {
+        return defaultModel;
+      }
+    }
+    const available = await this.getAvailableModels();
+    const first = available[0];
+    return first ? modelRuntime.getModel(first.provider, first.id) : undefined;
+  }
+
+  protected getModelRuntime() {
+    this.modelRuntimePromise ||= createModelRuntimeAdapter();
+    return this.modelRuntimePromise;
+  }
+
+  resetMemory() {
+    for (const session of this.sessions.values()) {
+      void session.then((s) => s.dispose()).catch(() => undefined);
+    }
+    const keys = new Set([
+      ...this.sessions.keys(),
+      ...this.subagentMonitors.keys(),
+      ...this.subagentCards.keys(),
+      ...this.sessionBuses.keys(),
+    ]);
+    for (const key of keys) this.disposeSubagentSession(key);
+    this.sessions.clear();
+    this.sessionFileStats.clear();
+    this.queues.clear();
+    this.state = { sessions: {}, models: {}, workspaces: {} };
+  }
+
+  protected recordSessionFileStat(key: string, sessionFile?: string) {
+    const filePath = sessionFile || this.state.sessions[key];
+    if (!filePath) {
+      this.sessionFileStats.delete(key);
+      return;
+    }
+    try {
+      if (existsSync(filePath)) {
+        const stat = statSync(filePath);
+        this.sessionFileStats.set(key, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+        });
+      }
+    } catch {}
+  }
+
+  protected async ensureSessionFresh(key: string): Promise<AgentSession> {
+    const cachedPromise = this.sessions.get(key);
+    if (!cachedPromise) {
+      return this.getSession(key);
+    }
+    const sessionFile = this.state.sessions[key];
+    const recorded = this.sessionFileStats.get(key);
+    if (sessionFile && existsSync(sessionFile)) {
+      try {
+        const currentStat = statSync(sessionFile);
+        const isModified = recorded
+          ? currentStat.mtimeMs > recorded.mtimeMs || currentStat.size !== recorded.size
+          : false;
+        if (isModified) {
+          debugLog("feishu.pi.session_hot_reload", {
+            key,
+            sessionFile,
+            recordedMtime: recorded?.mtimeMs,
+            currentMtime: currentStat.mtimeMs,
+            recordedSize: recorded?.size,
+            currentSize: currentStat.size,
+          });
+          await this.disposeSessionAsync(key);
+          const refreshed = this.createSession(key);
+          this.sessions.set(key, refreshed);
+          return refreshed;
+        }
+        if (!recorded) {
+          this.sessionFileStats.set(key, {
+            mtimeMs: currentStat.mtimeMs,
+            size: currentStat.size,
+          });
+        }
+      } catch {}
+    }
+    return cachedPromise;
+  }
+
+  protected getSession(key: string): Promise<AgentSession> {
+    const cached = this.sessions.get(key);
+    if (cached) return cached;
+    const created = this.createSession(key);
+    this.sessions.set(key, created);
+    return created;
+  }
+
+  protected previousTurn(key: string) {
+    // Keep a conversation serial for as long as Pi needs. A bridge-side queue
+    // timeout can start a second turn while the first is still streaming.
+    return this.queues.get(key) || Promise.resolve();
+  }
+
+  private async createSession(key: string): Promise<AgentSession> {
+    const workspaceCwd = this.getWorkspace(key);
+    ensureWorkspaceExists(workspaceCwd);
+    const existingFile = this.state.sessions[key];
+    const selected = this.state.models?.[key];
+    const modelRuntime = await this.getModelRuntime();
+    // 话题会话没有自己的模型设置时继承群主会话的模型（与 getSelectedNativeModel 同口径）
+    const model = selected
+      ? modelRuntime.getModel(selected.provider, selected.id)
+      : await this.resolveInheritedModel(key);
+    const sessionManager = existingFile && existsSync(existingFile)
+      ? SessionManager.open(existingFile, undefined, workspaceCwd)
+      : SessionManager.create(workspaceCwd);
+
+    // 每个飞书会话一个 eventBus：与同 loader 内的 pi-subagents 共用（会话间隔离）
+    const createBus = (PiSdk as unknown as { createEventBus?: () => { clear?: () => void } }).createEventBus;
+    const eventBus = typeof createBus === "function" ? createBus() : undefined;
+    this.subagentMonitors.get(key)?.dispose();
+    const monitor = new SubagentStatusMonitor({
+      key,
+      bus: eventBus as any,
+      onView: (view) => this.onSubagentView(key, view),
+      log: debugLog,
+    });
+    this.subagentMonitors.set(key, monitor);
+    if (eventBus) this.sessionBuses.set(key, eventBus as { clear?: () => void });
+    let session!: AgentSession;
+    try {
+    const loader = new DefaultResourceLoader({
+      cwd: workspaceCwd,
+      agentDir: getAgentDir(),
+      ...(eventBus ? { eventBus: eventBus as any } : {}),
+      systemPromptOverride: (base) =>
+        base?.trim()
+          ? `${base}\n\n${FEISHU_SYSTEM_PROMPT_APPEND}`
+          : FEISHU_SYSTEM_PROMPT_APPEND,
+    });
+
+    const previousChildEnv = process.env[CHILD_SESSION_ENV];
+    process.env[CHILD_SESSION_ENV] = "1";
+    try {
+      await loader.reload();
+    } finally {
+      if (previousChildEnv === undefined) delete process.env[CHILD_SESSION_ENV];
+      else process.env[CHILD_SESSION_ENV] = previousChildEnv;
+    }
+
+    const created = await createAgentSession({
+      cwd: workspaceCwd,
+      agentDir: getAgentDir(),
+      ...modelRuntime.sessionOptions,
+      model,
+      sessionManager,
+      resourceLoader: loader,
+      // 选择题卡片工具只在飞书会话里有意义，故按会话注入而不是扩展注册
+      customTools: [
+        this.buildAskTool(key),
+        ...this.buildLearnApprovalTools(key),
+        this.buildStageNotifyTool(key),
+      ],
+    } as any);
+    session = created.session;
+
+    // 诊断日志：确认自定义工具确实注入到了这个会话。
+    // 用于定位「插话 / resume 之后工具从工具表消失」到底是桥接没注入，还是 pi 侧在中断轮次后不再暴露。
+    debugLog("feishu.tools_injected", {
+      key,
+      sessionId: session.sessionId,
+      tools: ["feishu_ask", "feishu_learn_approval_submit", "feishu_learn_approval_status"],
+    });
+
+    // 注入飞书 UI 上下文：扩展的 ctx.ui.select/input/confirm 渲染成飞书卡片（而非 noOp）。
+    // mode 必须为 "rpc"，提问类扩展（rpiv-ask-user-question）据此走对话框原语而非 TUI。
+    await session.bindExtensions({
+      uiContext: createFeishuUiContext({
+        sessionKey: key,
+        askUser: (askKey, questions) => this.askUser(askKey, questions),
+        pushUiNotify: (text) => this.pushUiNotify(text),
+        onWidget: (widgetKey, content) => monitor.handleWidget(widgetKey, content),
+      }),
+      mode: "rpc",
+    });
+    } catch (error) {
+      monitor.dispose();
+      this.subagentMonitors.delete(key);
+      const bus = this.sessionBuses.get(key);
+      this.sessionBuses.delete(key);
+      try { bus?.clear?.(); } catch {}
+      throw error;
+    }
+    this.bridge?.attachSession(key, session.sessionId);
+    // 会话级长期订阅：保证 text_delta 在 prompt 期间一定能收到
+    session.subscribe((event: any) => {
+      const run = this.activeRuns.get(key);
+      run?.status?.updateFromEvent(event);
+      const delta = extractAssistantTextDelta(event);
+      if (delta && run && !run.stopped) {
+        // 优先 onDelta（与 prompt 绑定）；否则直接 append 到 status 卡
+        if (run.onDelta) run.onDelta(delta);
+        else if (run.status && typeof (run.status as any).append === "function") {
+          (run.status as any).append(delta);
+        }
+      } else if (delta && !run) {
+        // 没有 prompt 占用时来的增量：异步子 agent 完成 / 后台任务回传唤醒的这一轮。
+        // 原来这里静默丢弃，用户永远等不到「结果出来了」；现在接到兜底卡上。
+        this.externalCards.observeDelta(key, delta);
+      }
+      if (!run) {
+        // 外部唤醒轮的边界：agent_start 开轮、agent_end/agent_settled 收尾。
+        // prompt 轮里 run 一定存在（activeRuns 在 runPrompt 之前就 set），所以不会误判。
+        if (event.type === "agent_start") this.externalCards.begin(key, "agent_start");
+        if (event.type === "agent_end" || event.type === "agent_settled") {
+          void this.externalCards.end(key, () => extractLastAssistantText(session));
+        }
+      }
+      if (event.type === "message_end") {
+        handlePiMessageEnd(this.bridge, session.sessionId, key, event.message);
+      }
+    });
+
+    const desiredThinkingLevel = this.state.models?.[key]?.thinkingLevel;
+    if (desiredThinkingLevel && typeof (session as any).setThinkingLevel === "function") {
+      try {
+        (session as any).setThinkingLevel(desiredThinkingLevel);
+      } catch {}
+    }
+
+    if (session.sessionFile && this.state.sessions[key] !== session.sessionFile) {
+      this.state.sessions[key] = session.sessionFile;
+      writeJson(STATE_PATH, this.state);
+    }
+    this.recordSessionFileStat(key, session.sessionFile);
+    return session;
+  }
+}

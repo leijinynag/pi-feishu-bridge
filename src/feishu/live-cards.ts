@@ -21,6 +21,13 @@ export const INTERRUPTED_NOTE = "服务重启中，本轮回复已中断，请�
 
 const live = new Set<LiveCardSink>();
 
+/**
+ * 正在进行的收尾 Promise：信号路径（installExitFlush）与 session_shutdown 会先后触发，
+ * 两边必须共享同一轮收尾——否则后来者只看到被清空的册子、立刻返回 0，
+ * 进程照样提前退出，卡片仍停在「正在回复…」。
+ */
+let inflight: Promise<number> | null = null;
+
 export function registerLiveCard(sink: LiveCardSink): void {
   live.add(sink);
 }
@@ -36,6 +43,7 @@ export function liveCardCount(): number {
 /** 只测试用：清空登记表，避免用例之间互相污染 */
 export function resetLiveCards(): void {
   live.clear();
+  inflight = null;
 }
 
 async function withTimeout(task: Promise<unknown>, ms: number): Promise<boolean> {
@@ -62,22 +70,29 @@ async function withTimeout(task: Promise<unknown>, ms: number): Promise<boolean>
  * 把在册卡片全部收尾，返回成功条数。
  *
  * 先清册再收尾：收尾回调里可能又触发事件，重复进入会互相打架。
+ * 并发调用共享同一轮收尾，后来者等第一次真正发完再返回。
  * 单张卡超时/报错都不影响其他卡（退出路径上宁可少收一张，不能挂住不退）。
  */
-export async function finishLiveCards(
+export function finishLiveCards(
   note: string = INTERRUPTED_NOTE,
   timeoutMs = 2500,
 ): Promise<number> {
+  if (inflight) return inflight;
   const pending = [...live];
   live.clear();
-  if (pending.length === 0) return 0;
+  if (pending.length === 0) return Promise.resolve(0);
   console.error(`[feishu] 进程退出前收尾在册卡片 ${pending.length} 张`);
-  const results = await Promise.all(
-    pending.map((card) => withTimeout(card.finish("stopped", note), timeoutMs)),
-  );
-  const ok = results.filter(Boolean).length;
-  debugLog("feishu.live_cards.finished_on_exit", { total: pending.length, ok, note });
-  return ok;
+  inflight = (async () => {
+    const results = await Promise.all(
+      pending.map((card) => withTimeout(card.finish("stopped", note), timeoutMs)),
+    );
+    const ok = results.filter(Boolean).length;
+    debugLog("feishu.live_cards.finished_on_exit", { total: pending.length, ok, note });
+    return ok;
+  })().finally(() => {
+    inflight = null;
+  });
+  return inflight;
 }
 
 export type ExitFlushOptions = {

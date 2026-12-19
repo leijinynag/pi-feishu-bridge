@@ -127,3 +127,38 @@ test("退出 handler：文案可覆盖（TC-BRIDGE-LIVE-08）", async () => {
 
   assert.deepEqual(card.calls, [{ status: "stopped", note: "自定义说明" }]);
 });
+
+test("退出收尾幂等：先后两次调用共享同一轮，后来者等第一次发完（TC-BRIDGE-LIVE-09）", async () => {
+  resetLiveCards();
+  const calls: { status: string; note?: string }[] = [];
+  let finished = false;
+  const card: LiveCardSink = {
+    runId: "r-slow",
+    async finish(status, note) {
+      calls.push({ status, note });
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      finished = true;
+    },
+  };
+  registerLiveCard(card);
+
+  // 信号路径先启动收尾，session_shutdown 处理器紧接着再调一次
+  const fromSignal = finishLiveCards();
+  const fromShutdown = finishLiveCards();
+
+  assert.equal(await fromShutdown, 1, "第二次调用必须等到第一次真正发完并拿到同样结果");
+  assert.equal(finished, true, "第二次返回时卡片必须已经发完，不能被空册短路成 0");
+  assert.equal(await fromSignal, 1);
+  assert.equal(calls.length, 1, "同一张卡只收尾一次");
+});
+
+test("退出收尾幂等：收尾结束后新登记的卡片仍可再次收尾（TC-BRIDGE-LIVE-10）", async () => {
+  resetLiveCards();
+  assert.equal(await finishLiveCards(), 0);
+
+  const card = fakeCard("r-after");
+  registerLiveCard(card.card);
+
+  assert.equal(await finishLiveCards(), 1);
+  assert.equal(card.calls.length, 1);
+});

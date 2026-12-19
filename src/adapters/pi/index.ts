@@ -53,7 +53,7 @@ import { createSdkMeetingVcApi } from "../../feishu/meeting-api.ts";
 import { LearnApprovalClient } from "../../feishu/learn-approval.ts";
 import { markStageNoticed, planStageNotice } from "../../feishu/stage-notice.ts";
 import { ReplyCard, resolveCardTarget } from "../../feishu/reply-card.ts";
-import { installExitFlush } from "../../feishu/live-cards.ts";
+import { finishLiveCards, installExitFlush } from "../../feishu/live-cards.ts";
 import { electExtensionLeader } from "../../feishu/process-guard.ts";
 import { daemonCommand, daemonSpec } from "../../feishu/daemon-spec.ts";
 import {
@@ -1214,7 +1214,16 @@ export default function createPiFeishuExtension(pi: ExtensionAPI, options?: { ex
     }
   }
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (event) => {
+    // 进程退出（SIGTERM → pi rpc shutdown → dispose）时，pi 在 session_shutdown
+    // 处理完后立刻 process.exit(143)；信号路径的卡收尾是并发跑的，不等它就会
+    // 把「正在回复…」卡掐在中间态（卡片状态没更新就关掉了）。
+    // 只有 quit 才是真的退出；new/resume/fork/reload 属于会话切换，不能把卡标成重启中断。
+    if (event?.reason === "quit") {
+      try {
+        await finishLiveCards();
+      } catch {}
+    }
     await stop();
     clearStatus();
   });

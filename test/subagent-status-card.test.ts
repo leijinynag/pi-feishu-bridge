@@ -1,6 +1,3 @@
-/**
- * 「后台子任务」状态卡控制器测试：单写者状态机、节流、冻结/恢复、收尾与退出。
- */
 import test from "node:test";
 import assert from "node:assert/strict";
 import { SubagentStatusCardController } from "../src/feishu/subagent-status-card.ts";
@@ -44,113 +41,119 @@ function fakeOps(initialOpenFailure = false) {
   };
 }
 
-test("父轮结束后有活跃子任务才开卡，清空后翻成已结束并停止更新", async () => {
-  let now = T0;
+test("轮内派发即开卡、跨轮不冻结、同一批原地更新，人数而非活动触发刷新", async () => {
   const fake = fakeOps();
-  const controller = new SubagentStatusCardController({
-    ...fake.ops,
-    now: () => now,
-    throttleMs: 2_000,
-    log: () => {},
-  });
-
-  // 没有活跃任务：不开卡
-  controller.afterTurn(view(0));
+  const controller = new SubagentStatusCardController({ ...fake.ops, throttleMs: 0, log() {} });
+  controller.setView(view(0));
   await controller.flush();
   assert.equal(fake.opened.length, 0);
-
-  controller.afterTurn(view(1));
+  controller.setView(view(1));
   await controller.flush();
-  assert.equal(fake.opened.length, 1);
-  assert.equal(controller.phase, "live");
   assert.equal(controller.cardMessageId, "card-1");
-  assert.match(JSON.stringify(fake.opened[0]), /后台子任务（1 个进行中）/);
-
-  // 视图变化但节流窗口内只记录、不推送，不急着拍飞书接口
-  now += 1_000;
-  controller.setView(view(1, { activity: "read" }));
+  assert.match(JSON.stringify(fake.opened[0]), /1 个运行中/);
+  controller.afterTurn(view(1));
+  controller.setView(view(1, { activity: "edit" }));
   await controller.flush();
   assert.equal(fake.updates.length, 0);
-
-  // 过了节流窗口且内容变化 → 更新同一张卡
-  now += 5_000;
-  controller.setView(view(1, { activity: "read" }));
+  controller.setView(view(2));
   await controller.flush();
-  assert.equal(fake.updates.length, 1);
-  assert.equal(fake.updates[0].messageId, "card-1");
-  assert.match(JSON.stringify(fake.updates[0].card), /read/);
-
-  // 活跃清空 → 终态卡，之后不再更新
+  assert.match(JSON.stringify(fake.updates.at(-1)?.card), /2 个运行中/);
   controller.setView(view(0));
   await controller.flush();
   assert.equal(controller.phase, "closed");
   assert.equal(controller.cardMessageId, undefined);
-  assert.match(JSON.stringify(fake.updates.at(-1)!.card), /已结束/);
+  assert.match(JSON.stringify(fake.updates.at(-1)?.card), /已结束.*峰值.*2 个/);
+  assert.ok(fake.updates.every(row => row.messageId === "card-1"));
+  controller.setView(view(1));
+  controller.setView(view(0));
+  await controller.flush();
+  assert.equal(fake.opened.length, 2);
+  assert.match(JSON.stringify(fake.updates.at(-1)), /card-2.*峰值.*1 个/);
 });
 
-test("新一轮开始冻结状态卡，结束后有活跃任务恢复更新、无任务定格", async () => {
-  let now = T0;
+test("开卡网络在途时已结束，仍在该卡收尾，峰值、失败和下一批互不覆盖", async () => {
   const fake = fakeOps();
-  const controller = new SubagentStatusCardController({ ...fake.ops, now: () => now, throttleMs: 0, log: () => {} });
-  controller.afterTurn(view(1));
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const controller = new SubagentStatusCardController({ ...fake.ops, log() {},
+    openCard: async (card) => { await pending; return fake.ops.openCard(card); },
+  });
+  controller.setView(view(1));
+  await Promise.resolve();
+  controller.setView(view(3, { hasFailure: true }));
+  controller.setView(view(0));
+  controller.setView(view(2));
+  release();
   await controller.flush();
-  assert.equal(controller.phase, "live");
-
-  controller.beforeTurn();
+  assert.equal(fake.opened.length, 2);
+  assert.match(JSON.stringify(fake.updates.at(0)), /card-1.*orange.*峰值.*3 个/);
+  assert.equal(controller.cardMessageId, "card-2");
+  controller.setView(view(0));
   await controller.flush();
-  assert.equal(controller.phase, "frozen");
-  assert.match(JSON.stringify(fake.updates.at(-1)!.card), /转入当前回复/);
+  assert.match(JSON.stringify(fake.updates.at(-1)), /card-2.*green.*峰值.*2 个/);
+});
 
-  // 冻结期间监视器更新不写这张卡，避免和当前回复卡同时刷新同一个子任务
-  const updatesBefore = fake.updates.length;
-  controller.setView(view(1, { activity: "edit" }));
+test("节流窗口内合并为最后一次人数，末次没有新事件也能发出；迟到定时器不能覆盖终态", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: T0 });
+  const fake = fakeOps();
+  const controller = new SubagentStatusCardController({ ...fake.ops, throttleMs: 500, log() {} });
+  controller.setView(view(1));
   await controller.flush();
-  assert.equal(fake.updates.length, updatesBefore);
-
-  // 新轮结束仍有活跃 → 解冻恢复
-  controller.afterTurn(view(1, { activity: "edit" }));
+  controller.setView(view(3));
+  controller.setView(view(2));
   await controller.flush();
-  assert.equal(controller.phase, "live");
-  assert.equal(fake.updates.length, updatesBefore + 1);
-
-  // 新轮结束已无活跃 → 收尾
+  assert.equal(fake.updates.length, 0);
+  t.mock.timers.tick(500);
+  await controller.flush();
+  assert.equal(fake.updates.length, 1);
+  assert.match(JSON.stringify(fake.updates[0]), /2 个运行中/);
+  controller.setView(view(1));
   controller.afterTurn(view(0));
   await controller.flush();
-  assert.equal(controller.phase, "closed");
-  assert.match(JSON.stringify(fake.updates.at(-1)!.card), /已结束/);
+  t.mock.timers.tick(2000);
+  await controller.flush();
+  assert.equal(fake.updates.length, 2);
+  assert.match(JSON.stringify(fake.updates.at(-1)), /已结束.*峰值.*3 个/);
 });
 
-test("开卡失败不崩且下次可重试；关闭开关时不发卡", async () => {
+test("开卡失败可重试，关闭开关不开卡，退出后不再推送", async () => {
   const fake = fakeOps(true);
-  const controller = new SubagentStatusCardController({ ...fake.ops, throttleMs: 0, log: () => {} });
-  controller.afterTurn(view(1));
+  const controller = new SubagentStatusCardController({ ...fake.ops, throttleMs: 0, log() {} });
+  controller.setView(view(1));
   await controller.flush();
-  assert.equal(controller.phase, "idle");
   assert.equal(fake.opened.length, 1);
-
   fake.setOpenOk(true);
   controller.afterTurn(view(1));
   await controller.flush();
   assert.equal(controller.phase, "live");
+  await controller.finish("stopped", "服务重启中");
+  assert.match(JSON.stringify(fake.updates.at(-1)), /桥接已重启/);
+  controller.setView(view(1));
+  const disabled = new SubagentStatusCardController({ ...fake.ops, isEnabled: () => false, log() {} });
+  disabled.setView(view(2));
+  disabled.afterTurn(view(2));
+  await Promise.all([disabled.flush(), controller.flush()]);
   assert.equal(fake.opened.length, 2);
-
-  const disabledFake = fakeOps();
-  const disabled = new SubagentStatusCardController({
-    ...disabledFake.ops,
-    isEnabled: () => false,
-    log: () => {},
-  });
-  disabled.afterTurn(view(1));
-  await disabled.flush();
-  assert.equal(disabledFake.opened.length, 0);
 });
 
-test("daemon 退出：LiveCardSink.finish 把状态卡翻成「桥接已重启」", async () => {
+test("开卡期间退出仍要收尾；终态写入失败原卡重试，不重发新消息", async () => {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
   const fake = fakeOps();
-  const controller = new SubagentStatusCardController({ ...fake.ops, throttleMs: 0, log: () => {} });
-  controller.afterTurn(view(1));
-  await controller.flush();
-  await controller.finish("stopped", "服务重启中");
-  assert.match(JSON.stringify(fake.updates.at(-1)!.card), /桥接已重启/);
-  assert.equal(controller.cardMessageId, undefined);
+  let attempts = 0;
+  const controller = new SubagentStatusCardController({ log() {},
+    openCard: async card => { await pending; return fake.ops.openCard(card); },
+    updateCard: async (id, card) => {
+      if (++attempts === 1) throw new Error("更新失败");
+      await fake.ops.updateCard(id, card);
+    },
+  });
+  controller.setView(view(2));
+  await Promise.resolve();
+  const finished = controller.finish("stopped");
+  release();
+  await finished;
+  assert.equal(attempts, 2);
+  assert.equal(fake.opened.length, 1);
+  assert.match(JSON.stringify(fake.updates), /card-1.*桥接已重启/);
 });

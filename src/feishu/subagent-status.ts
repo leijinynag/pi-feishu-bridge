@@ -43,10 +43,13 @@ export type SubagentSnapshot = {
   version?: number;
   generatedAt?: number;
   runs: SubagentSnapshotNode[];
+  truncated?: boolean;
 };
 
 export type SubagentStatusEntry = {
   id: string;
+  /** 同一分支在分配 runId 前后、前后台交接时仍有相同的父级和步骤键。 */
+  slot?: string;
   agent: string;
   label?: string;
   state: string;
@@ -57,12 +60,17 @@ export type SubagentStatusEntry = {
 
 export type SubagentStatusView = {
   active: SubagentStatusEntry[];
+  /** 活跃条目包含排队，不能直接作为正在工作的人数。 */
   activeCount: number;
   totalRuns: number;
   hasFailure: boolean;
+  coordinating?: boolean;
+  requested?: number;
+  truncated?: boolean;
+  unavailable?: boolean;
 };
 
-const ACTIVE_STATES = new Set(["queued", "running", "pending"]);
+const ACTIVE_STATES = new Set(["queued", "running", "pending", "unknown"]);
 const FAILED_STATES = new Set(["failed", "partial", "rejected", "stopped"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -116,10 +124,12 @@ export function parseSubagentSnapshot(raw: unknown): SubagentSnapshot | undefine
   const runs = raw.runs
     .map((run) => normalizeNode(run))
     .filter((run): run is SubagentSnapshotNode => Boolean(run));
+  const omitted = isRecord(raw.omitted) ? raw.omitted : {};
   return {
     kind: SUBAGENT_SNAPSHOT_KIND,
     version: 1,
     generatedAt: readNumber(raw.generatedAt),
+    truncated: (readNumber(omitted.runs) ?? 0) > 0 || (readNumber(omitted.children) ?? 0) > 0 || omitted.byteLimitExceeded === true,
     runs,
   };
 }
@@ -158,49 +168,78 @@ export function snapshotFromFleet(fleet: unknown): SubagentSnapshot | undefined 
       : [undefined, undefined];
     runs.push({
       id: readString(raw.key) ?? `${agent}:${runs.length}`,
-      kind: "subagent",
+      kind: agent === "workflow" ? "workflow" : "subagent",
       label: agent,
-      state: "running",
+      // fleet 旧协议把排队和运行混在一起，连工作流自身也算在 totalActive 内。
+      state: readString(raw.state) ?? "unknown",
       startedAt: readNumber(raw.startedAt),
       activity: { currentTool },
       progressText,
       agent,
     });
   }
-  return { kind: SUBAGENT_SNAPSHOT_KIND, version: 1, runs };
+  return { kind: SUBAGENT_SNAPSHOT_KIND, version: 1, runs, truncated: (readNumber(fleet.omitted) ?? 0) > 0 };
 }
 
-/** 把状态快照里的活跃节点拍平成展示条目（子步骤优先，避免把工作流父节点重复列一遍） */
-export function summarizeSubagentSnapshot(snapshot?: SubagentSnapshot): SubagentStatusView {
-  if (!snapshot) return { active: [], activeCount: 0, totalRuns: 0, hasFailure: false };
-  const active: SubagentStatusEntry[] = [];
+export function stepSlot(parent: string, key: string): string {
+  return JSON.stringify([parent, key]);
+}
+
+/** 先建立分支 → 真实运行 ID 的别名，再归并；同名 scout 不一定是同一个人。 */
+export function uniqueSubagents(entries: SubagentStatusEntry[]): SubagentStatusEntry[] {
+  const aliases = new Map<string, string>();
+  for (const row of entries) {
+    if (row.slot && row.slot !== row.id) aliases.set(row.slot, row.id);
+  }
+  const seen = new Map<string, SubagentStatusEntry>();
+  for (const row of entries) {
+    const id = aliases.get(row.slot ?? row.id) ?? row.id;
+    if (!seen.has(id)) seen.set(id, row);
+  }
+  return [...seen.values()];
+}
+
+export function liveNode(node: SubagentSnapshotNode): boolean {
+  return ACTIVE_STATES.has(node.state ?? "");
+}
+
+/** 只数真实执行单元。普通 run 有自己的步骤时不再算一次；步骤另派的嵌套 run 则独立计数。 */
+export function summarizeSubagentSnapshot(snapshot?: SubagentSnapshot, previous?: Set<string>): SubagentStatusView {
+  const rows: SubagentStatusEntry[] = [];
   let hasFailure = false;
-
-  const visitFailure = (node: SubagentSnapshotNode) => {
-    const state = node.state ?? "";
-    if (FAILED_STATES.has(state)) hasFailure = true;
-    for (const child of node.children ?? []) visitFailure(child);
-  };
-
-  for (const run of snapshot.runs) {
-    visitFailure(run);
-    const activeChildren = (run.children ?? []).filter((child) => ACTIVE_STATES.has(child.state ?? ""));
-    const source = activeChildren.length > 0 ? activeChildren : ACTIVE_STATES.has(run.state ?? "") ? [run] : [];
-    for (const node of source) {
-      const agent = node.agent || run.agent || node.label || run.label || "subagent";
-      active.push({
-        id: node.id || run.id || `${agent}:${active.length}`,
-        agent,
-        label: node.label !== agent ? node.label : undefined,
-        state: node.state ?? "running",
-        activity: describeActivity(node, run),
-        progressText: node.progressText ?? run.progressText,
-        startedAt: node.startedAt ?? run.startedAt,
+  let coordinating = false;
+  const failed = (node: SubagentSnapshotNode): boolean => FAILED_STATES.has(node.state ?? "") || Boolean(node.children?.some(failed));
+  function visit(node: SubagentSnapshotNode, root: SubagentSnapshotNode, id: string, slot?: string, ownerLive = true) {
+    if (node.kind === "host-step") return;
+    // 完成的父 run 可能还挂着独立存活的嵌套 run；只屏蔽它本身和它清理前残留的步骤。
+    const live = liveNode(node) && (node.kind !== "step" || ownerLive);
+    coordinating ||= live;
+    const children = node.children ?? [];
+    const steps = children.filter(child => child.kind === "step");
+    if (live && node.kind !== "workflow" && !steps.length && node.state !== "unknown") {
+      const agent = node.agent || root.agent || node.label || root.label || "subagent";
+      rows.push({
+        id, slot, agent, label: node.label !== agent ? node.label : undefined,
+        state: node.state === "pending" ? "queued" : node.state!,
+        activity: describeActivity(node, root), progressText: node.progressText ?? root.progressText,
+        startedAt: node.startedAt ?? root.startedAt,
       });
     }
+    children.forEach((child, index) => {
+      const branch = stepSlot(id, child.id ?? String(index));
+      const self = node.kind === "subagent" && steps.length === 1 && child.kind === "step";
+      const childId = child.runId ?? (self ? id : child.kind === "step" ? branch : child.id ?? branch);
+      visit(child, root, childId, child.kind === "step" ? branch : undefined, live);
+    });
   }
-  active.sort((left, right) => (left.startedAt ?? 0) - (right.startedAt ?? 0));
-  return { active, activeCount: active.length, totalRuns: snapshot.runs.length, hasFailure };
+  const runs = snapshot?.runs ?? [];
+  runs.forEach((run, index) => {
+    // 快照保留已结束任务，不能把上周失败的任务记到这次派发头上。
+    if ((!previous || liveNode(run) || previous.has(run.id ?? "")) && failed(run)) hasFailure = true;
+    visit(run, run, run.id ?? `root:${index}`);
+  });
+  const active = uniqueSubagents(rows).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
+  return { active, activeCount: active.length, totalRuns: runs.length, hasFailure, coordinating, truncated: snapshot?.truncated };
 }
 
 function describeActivity(node: SubagentSnapshotNode, run: SubagentSnapshotNode): string | undefined {
@@ -268,41 +307,43 @@ export function renderSubagentBanner(entries: SubagentStatusEntry[], now = Date.
   return text.length <= maxChars ? text : `${text.slice(0, maxChars - 1)}…`;
 }
 
-export type SubagentCardPhase = "active" | "frozen" | "done";
+export function hasSubagentWork(view: SubagentStatusView): boolean {
+  return Boolean(view.coordinating || view.activeCount > 0);
+}
 
-/** 独立「后台子任务」状态卡（1.0 interactive 卡片 JSON，createCard/updateCard 通用） */
+export function countRunning(view: SubagentStatusView): number {
+  return view.active.filter(entry => entry.state === "running").length;
+}
+
+/** 只允许数值和固定文案进飞书，不能把任务、角色、路径或工具名带入状态卡。 */
 export function renderSubagentStatusCard(
   view: SubagentStatusView,
-  options: { phase: SubagentCardPhase; now?: number; maxEntries?: number },
+  options: { phase: "active" | "done" | "interrupted" | "restart"; peak?: number; lowerBound?: boolean },
 ): object {
-  const now = options.now ?? Date.now();
-  const maxEntries = options.maxEntries ?? 5;
-  const listed = view.active.slice(0, maxEntries).map((entry) => {
-    const detail = sanitizeSubagentText(entry.activity ?? "", 64) || subagentStateLabel(entry.state);
-    const elapsed = entry.startedAt ? ` · ${formatElapsedQuantized(now - entry.startedAt)}` : "";
-    return `- **${entry.agent}** · ${subagentStateLabel(entry.state)}${detail ? ` · ${detail}` : ""}${elapsed}`;
-  });
-  const more = view.active.length > listed.length ? `\n…另有 ${view.active.length - listed.length} 个` : "";
-  const lines: string[] = [];
+  const running = countRunning(view);
+  const queued = view.active.filter(entry => entry.state === "queued" || entry.state === "pending").length;
+  const lower = view.truncated ? "至少 " : "";
+  const peak = options.peak ? `并发峰值：${options.lowerBound ? "至少 " : ""}${options.peak} 个。` : "";
   let title: string;
+  let body: string;
   let template: string;
   if (options.phase === "active") {
-    title = `🤖 后台子任务（${view.activeCount} 个进行中）`;
+    const waiting = queued ? ` · ${lower}${queued} 个排队` : "";
+    const pending = view.requested ? `正在派发 ${view.requested} 个` : "正在调度";
+    const visible = !running && view.truncated ? "运行人数同步中" : `${lower}${running} 个运行中`;
+    const counts = running || queued ? visible + waiting : pending;
+    title = `🤖 子代理：${counts}`;
     template = "blue";
-    lines.push(...listed);
-    if (listed.length === 0) lines.push("（暂无活跃子任务）");
-    if (more) lines.push(more.trim());
-    lines.push("<font color='grey'>内容随子任务状态更新；有新回复时本卡暂停更新。</font>");
-  } else if (options.phase === "frozen") {
-    title = "🤖 后台子任务（转入当前回复）";
-    template = "grey";
-    lines.push("子任务仍在后台运行；状态显示在当前回复卡顶部，本卡暂停更新。");
-  } else {
-    title = view.hasFailure ? "⚠️ 后台子任务已结束" : "✅ 后台子任务已结束";
+    body = view.truncated ? "仅统计当前可见的子代理。" : "人数自动更新，排队和工作流调度不计入运行人数。";
+  } else if (options.phase === "done") {
+    title = `${view.hasFailure ? "⚠️" : "✅"} 子代理已结束`;
     template = view.hasFailure ? "orange" : "green";
-    lines.push(view.hasFailure ? "后台子任务已结束（含失败或被停止的任务）。" : "全部后台子任务已结束。");
+    body = (peak || "未记录到运行人数。") + (view.hasFailure ? "有任务失败或被停止。" : "");
+  } else {
+    title = options.phase === "restart" ? "🤖 子代理：桥接已重启" : "🤖 子代理：已停止跟踪";
+    template = "grey";
+    body = `当前运行状态未知。${peak}`;
   }
-  const body = lines.join("\n").slice(0, 2500);
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: { template, title: { tag: "plain_text", content: title } },

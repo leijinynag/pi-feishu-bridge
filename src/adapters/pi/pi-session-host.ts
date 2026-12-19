@@ -18,11 +18,11 @@ import type { FeishuState } from "../../feishu/types.ts";
 import type { FeishuUiNotifyPayload } from "../../feishu/ui-notify.ts";
 import { ensureWorkspaceExists } from "../../feishu/workspace.ts";
 import { createFeishuUiContext } from "./feishu-ui-context.ts";
-import { type SubagentStatusView } from "../../feishu/subagent-status.ts";
+import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
 import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
 import type { ConversationTimeouts, RuntimeModel } from "../../feishu/runtime.ts";
-import { PiSessionTools } from "./pi-session-tools.ts";
+import { PiSessionTools, type ActiveRun } from "./pi-session-tools.ts";
 import {
   createModelRuntimeAdapter,
   extractAssistantTextDelta,
@@ -59,7 +59,7 @@ export abstract class PiSessionHost extends PiSessionTools {
   private externalCardOpener?: ExternalCardOpener;
   /** 外部唤醒轮的轮次追踪与卡片驱动（纯逻辑，可单测；开卡动作走上面注入的能力） */
   protected readonly externalCards = new ExternalCardController(() => this.externalCardOpener, { log: debugLog });
-  /** 会话级 pi-subagents 状态监视器与「后台子任务」状态卡控制器 */
+  /** 会话级 pi-subagents 状态监视器与独立人数卡控制器 */
   protected readonly subagentMonitors = new Map<string, SubagentStatusMonitor>();
   protected readonly subagentCards = new Map<string, SubagentStatusCardController>();
   private readonly sessionBuses = new Map<string, { clear?: () => void }>();
@@ -73,16 +73,33 @@ export abstract class PiSessionHost extends PiSessionTools {
     this.externalCardOpener = opener;
   }
 
-  /** 由适配器注入「后台子任务」状态卡的发送/更新能力（飞书连接就绪后调用） */
+  /** 由适配器注入独立人数卡的发送/更新能力（飞书连接就绪后调用） */
   setSubagentStatusCardOps(ops: {
     openCard: (key: string, card: object) => Promise<string | undefined>;
     updateCard: (messageId: string, card: object) => Promise<void>;
   }) {
     this.subagentCardOps = ops;
+    for (const [key, monitor] of this.subagentMonitors) this.onSubagentView(key, monitor.getView());
+  }
+
+  protected independentSubagentCard(): boolean {
+    return Boolean(this.subagentCardOps) && loadConfig()?.subagentStatusCard !== "off";
   }
 
   private onSubagentView(key: string, view: SubagentStatusView) {
-    this.subagentCards.get(key)?.setView(view);
+    if (!hasSubagentWork(view) && !this.subagentCards.has(key)) return;
+    this.ensureSubagentCard(key)?.setView(view);
+  }
+
+  /** 只分流派发和等待事件，避免原回复卡显示任务内容。关卡时沿用旧横幅。 */
+  private forwardSessionEvent(key: string, monitor: SubagentStatusMonitor, event: any, status?: ActiveRun["status"]) {
+    if (this.subagentMonitors.get(key) !== monitor) return;
+    if (event.type === "agent_settled" || event.type?.startsWith("tool_execution_")) {
+      monitor.handleSessionEvent(event);
+      if (["subagent", "subagent_workflow", "subagent_resume", "subagent_wait"].includes(event.toolName)
+          && this.independentSubagentCard()) return;
+    }
+    status?.updateFromEvent(event);
   }
 
   private ensureSubagentCard(key: string): SubagentStatusCardController | undefined {
@@ -93,7 +110,7 @@ export abstract class PiSessionHost extends PiSessionTools {
       controller = new SubagentStatusCardController({
         openCard: (card) => ops.openCard(key, card),
         updateCard: (messageId, card) => ops.updateCard(messageId, card),
-        isEnabled: () => loadConfig()?.subagentStatusCard !== "off",
+        isEnabled: () => this.independentSubagentCard(),
         log: debugLog,
       });
       this.subagentCards.set(key, controller);
@@ -102,11 +119,11 @@ export abstract class PiSessionHost extends PiSessionTools {
   }
 
   protected afterSubagentTurn(key: string) {
-    if (!this.subagentCardOps) return;
-    const view = this.subagentMonitors.get(key)?.getView()
-      ?? { active: [], activeCount: 0, totalRuns: 0, hasFailure: false };
-    if (view.activeCount === 0 && !this.subagentCards.has(key)) return;
-    this.ensureSubagentCard(key)?.afterTurn(view);
+    const monitor = this.subagentMonitors.get(key);
+    if (!monitor) return;
+    // 中断或旧版 SDK 可能没有 agent_settled；未结束的后台任务仍由快照接管。
+    monitor.handleSessionEvent({ type: "agent_settled" });
+    this.subagentCards.get(key)?.afterTurn(monitor.getView());
   }
 
   /** 集中清理某会话的 session / eventBus / monitor / 状态卡控制器 */
@@ -399,18 +416,15 @@ export abstract class PiSessionHost extends PiSessionTools {
       mode: "rpc",
     });
     } catch (error) {
-      monitor.dispose();
-      this.subagentMonitors.delete(key);
-      const bus = this.sessionBuses.get(key);
-      this.sessionBuses.delete(key);
-      try { bus?.clear?.(); } catch {}
+      if (this.subagentMonitors.get(key) === monitor) this.disposeSubagentSession(key);
+      else monitor.dispose();
       throw error;
     }
     this.bridge?.attachSession(key, session.sessionId);
     // 会话级长期订阅：保证 text_delta 在 prompt 期间一定能收到
     session.subscribe((event: any) => {
       const run = this.activeRuns.get(key);
-      run?.status?.updateFromEvent(event);
+      this.forwardSessionEvent(key, monitor, event, run?.status);
       const delta = extractAssistantTextDelta(event);
       if (delta && run && !run.stopped) {
         // 优先 onDelta（与 prompt 绑定）；否则直接 append 到 status 卡

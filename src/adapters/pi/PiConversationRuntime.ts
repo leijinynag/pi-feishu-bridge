@@ -86,9 +86,8 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
       const session = await this.ensureSessionFresh(key);
       const run: ActiveRun = { session, runId: status?.runId, stopped: false, status, onDelta, askHistory: [] };
       this.activeRuns.set(key, run);
-      // 新一轮开始：冻结上一轮留下的「后台子任务」状态卡，避免与当前回复卡同时写同一个子任务
-      this.subagentCards.get(key)?.beforeTurn();
-      if (status && "setSubagentStatusSource" in status && typeof (status as any).setSubagentStatusSource === "function") {
+      // 独立卡贯穿主回复与后台阶段；仅关闭独立卡时继续在原卡展示横幅。
+      if (status && !this.independentSubagentCard() && typeof (status as any).setSubagentStatusSource === "function") {
         (status as any).setSubagentStatusSource(() => {
           const monitor = this.subagentMonitors.get(key);
           if (!monitor) return "";

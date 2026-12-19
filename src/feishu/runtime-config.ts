@@ -42,7 +42,7 @@ export type RuntimeConfigView = {
    * - interrupt：立即打断当前生成，用新消息开新一轮
    */
   messageDelivery?: "queue" | "interrupt";
-  /** 父轮结束后的后台子任务状态卡：auto（默认）| off */
+  /** 派发时的子代理人数状态卡：auto（默认）| off */
   subagentStatusCard?: "auto" | "off";
   /**
    * 工具执行过程展示档位（默认 off）：

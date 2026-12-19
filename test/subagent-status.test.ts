@@ -142,36 +142,64 @@ test("横幅：最多列 3 个 + 等 N 个，带状态与耗时，长度受限",
   assert.equal(renderSubagentBanner([], T0), "");
 });
 
-test("状态卡：active/frozen/done 三态结构、文案与长度上限", () => {
-  const entries = [1, 2, 3, 4, 5, 6].map((i) => ({
-    id: `run-${i}`,
-    agent: `agent${i}`,
-    state: "running",
-    activity: "正在检查 /tmp/a/b.ts 并运行 bash",
-    startedAt: T0,
-  }));
-  const view = { active: entries, activeCount: 6, totalRuns: 6, hasFailure: false };
-
-  const active: any = renderSubagentStatusCard(view, { phase: "active", now: T0 + 10_000 });
+test("状态卡只展示人数，区分运行与排队；结构、字节上限和终态峰值", () => {
+  const view = summarizeSubagentSnapshot({ runs: [{ id: "w", kind: "workflow", state: "running", children: [
+    { id: "a", kind: "step", agent: "reviewer", state: "running", progressText: "敏感任务".repeat(10000) },
+    { id: "b", kind: "step", agent: "scout", state: "running", activity: { currentTool: "bash" } },
+    { id: "c", kind: "step", label: "机密", state: "queued" },
+    { id: "check", kind: "host-step", state: "running" },
+  ] }] });
+  const active: any = renderSubagentStatusCard(view, { phase: "active" });
   assert.equal(active.config.wide_screen_mode, true);
-  assert.match(active.header.title.content, /6 个进行中/);
+  assert.equal(active.config.update_multi, true);
   assert.equal(active.header.template, "blue");
-  const activeBody = active.elements[0].text.content;
-  assert.match(activeBody, /agent1/);
-  assert.match(activeBody, /另有 1 个/);
-  assert.equal(activeBody.includes("/tmp/a/b.ts"), false);
-  assert.equal(activeBody.length <= 2500, true);
-  assert.equal(JSON.stringify(active).length < 30_000, true, "整卡必须低于飞书 30KB 上限");
-
-  const frozen: any = renderSubagentStatusCard(view, { phase: "frozen", now: T0 });
-  assert.equal(frozen.header.template, "grey");
-  assert.match(frozen.header.title.content, /转入当前回复/);
-  assert.match(frozen.elements[0].text.content, /当前回复卡顶部/);
-
-  const done: any = renderSubagentStatusCard({ ...view, active: [], activeCount: 0, hasFailure: false }, { phase: "done" });
-  assert.equal(done.header.template, "green");
+  assert.equal(active.header.title.tag, "plain_text");
+  assert.match(active.header.title.content, /2 个运行中 · 1 个排队/);
+  assert.equal(active.elements.length, 1);
+  assert.equal(active.elements[0].tag, "div");
+  assert.ok(active.elements[0].text.content.length > 0 && active.elements[0].text.content.length <= 2500);
+  assert.doesNotMatch(JSON.stringify(active), /reviewer|scout|敏感任务|机密|bash/);
+  assert.ok(Buffer.byteLength(JSON.stringify(active)) < 30_000);
+  const done: any = renderSubagentStatusCard(summarizeSubagentSnapshot(), { phase: "done", peak: 2 });
   assert.match(done.header.title.content, /已结束/);
-  const failed: any = renderSubagentStatusCard({ ...view, active: [], activeCount: 0, hasFailure: true }, { phase: "done" });
+  assert.match(done.elements[0].text.content, /峰值.*2 个/);
+  assert.equal(done.header.template, "green");
+  const failed: any = renderSubagentStatusCard({ ...view, hasFailure: true }, { phase: "done", peak: 2 });
   assert.equal(failed.header.template, "orange");
-  assert.match(failed.header.title.content, /已结束/);
+  assert.match(failed.elements[0].text.content, /失败|停止/);
+});
+
+test("调度器、宿主步骤、完成的父节点不算人，嵌套代理和同名分支按身份计数", () => {
+  const leaf = { id: "step:0", kind: "step", agent: "scout", state: "running" };
+  const nested = { id: "child", kind: "subagent", state: "running", children: [leaf] };
+  const graph = { id: "flow", kind: "workflow", state: "running", children: [
+    { ...leaf, id: "a", runId: "one", children: [nested] },
+    { ...leaf, id: "b", runId: "two" },
+    { id: "host", kind: "host-step", state: "running" },
+    { id: "empty", kind: "workflow", state: "queued" },
+  ] };
+  const view = summarizeSubagentSnapshot({ runs: [graph, nested, { ...nested, id: "two" }, { ...graph, id: "old", state: "complete" }] });
+  assert.equal(view.active.length, 3);
+  assert.equal(summarizeSubagentSnapshot({ runs: [{ ...graph, children: [] }] }).activeCount, 0);
+  assert.equal(summarizeSubagentSnapshot({ runs: [{ ...nested, children: [{ ...leaf, state: "complete" }] }] }).activeCount, 0);
+});
+
+test("快照裁剪只报可见下限，缺状态的 fleet 不把工作流或排队猜成运行", () => {
+  const snap = parseSubagentSnapshot({ ...snapshotPayload([{ id: "r", kind: "subagent", state: "running" }]),
+    omitted: { runs: 0, children: 3, byteLimitExceeded: false } });
+  const card = renderSubagentStatusCard(summarizeSubagentSnapshot(snap), { phase: "active" });
+  assert.match(JSON.stringify(card), /至少 1 个运行中/);
+  const fleet = snapshotFromFleet({ totalActive: 9, entries: [{ agent: "workflow" }, { agent: "scout" }] });
+  const degraded = renderSubagentStatusCard(summarizeSubagentSnapshot(fleet), { phase: "active" });
+  assert.doesNotMatch(JSON.stringify(degraded), /[1-9] 个运行中/);
+});
+
+test("父任务结束后子代理可以独立存活，但旧步骤自身不再占人数", () => {
+  const child = { id: "nested", kind: "subagent", state: "running" };
+  const view = summarizeSubagentSnapshot({ runs: [{ id: "root", kind: "subagent", state: "complete", children: [
+    { id: "stale", kind: "step", state: "running" },
+    { id: "done", kind: "step", state: "complete", children: [child] },
+  ] }] });
+  assert.equal(view.activeCount, 1);
+  assert.equal(view.active[0].id, "nested");
 });

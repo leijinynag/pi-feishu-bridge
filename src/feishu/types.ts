@@ -85,8 +85,8 @@ export type FeishuConfig = {
    */
   messageDelivery?: "queue" | "interrupt";
   /**
-   * 父轮结束后的「后台子任务」状态卡开关（默认 auto）：
-   * - auto：仍有活跃后台子任务时自动发/维护一张卡片
+   * 子代理人数状态卡开关（默认 auto）：
+   * - auto：派发时开卡，同批次跨轮更新，结束后保留并发峰值
    * - off：不发状态卡（回复卡顶部横幅仍保留）
    */
   subagentStatusCard?: "auto" | "off";

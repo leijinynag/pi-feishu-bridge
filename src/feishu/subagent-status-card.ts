@@ -1,24 +1,11 @@
 /**
- * 「🤖 后台子任务」状态卡控制器（纯状态机，不直接碰飞书 SDK）。
- *
- * 生命周期（单写者）：
- * - 父轮结束后仍有活跃子任务 → `afterTurn(view)` 开卡，之后随监视器更新原地刷新；
- * - 用户发来新消息进入新一轮 → `beforeTurn()` 把状态卡翻成「已转入当前回复」并冻结，
- *   避免与当前回复卡（顶部横幅）同时刷新；
- * - 新一轮结束仍有子任务 → `afterTurn` 解冻恢复更新；
- * - 活跃子任务清空 → 翻成「已结束」并停更，注销 live-cards；
- * - daemon 退出 → 实现 LiveCardSink，由退出收尾翻成「桥接已重启，状态未知」。
+ * 一个会话只有一个写者。一批从第一次派发开始，到前台调用、后台 run 和工作流都结束为止。
+ * 批次边界和峰值在收事件时确定，不等飞书返回消息 ID；网络操作按顺序消费各自的批次。
  */
 import { randomUUID } from "node:crypto";
 import { debugLog } from "./debug.ts";
 import { registerLiveCard, unregisterLiveCard, type LiveCardSink } from "./live-cards.ts";
-import {
-  renderSubagentStatusCard,
-  type SubagentStatusView,
-} from "./subagent-status.ts";
-
-const EMPTY_VIEW: SubagentStatusView = { active: [], activeCount: 0, totalRuns: 0, hasFailure: false };
-const DEFAULT_THROTTLE_MS = 2_000;
+import { countRunning, hasSubagentWork, renderSubagentStatusCard, type SubagentStatusView } from "./subagent-status.ts";
 
 export type SubagentStatusCardOps = {
   openCard: (card: object) => Promise<string | undefined>;
@@ -29,237 +16,173 @@ export type SubagentStatusCardOps = {
   throttleMs?: number;
 };
 
-type CardState = "idle" | "live" | "frozen" | "closed";
+type Batch = {
+  view: SubagentStatusView;
+  peak: number;
+  lowerBound: boolean;
+  failed: boolean;
+  trackingGap: boolean;
+  messageId?: string;
+  lastRendered?: string;
+  nextPushAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  queued: boolean;
+  retries: number;
+};
 
 export class SubagentStatusCardController implements LiveCardSink {
   readonly runId = randomUUID();
   private readonly ops: SubagentStatusCardOps;
   private readonly now: () => number;
-  private readonly log: (event: string, data?: Record<string, unknown>) => void;
+  private readonly log: NonNullable<SubagentStatusCardOps["log"]>;
   private readonly throttleMs: number;
-  private state: CardState = "idle";
-  private view: SubagentStatusView = EMPTY_VIEW;
-  private messageId: string | undefined;
-  private lastRendered = "";
-  private lastPushAt = 0;
-  private queue: Promise<void> = Promise.resolve();
+  private batch?: Batch;
+  private queue = Promise.resolve();
   private disposed = false;
-  private opening = false;
+  private closed = false;
 
   constructor(ops: SubagentStatusCardOps) {
     this.ops = ops;
-    this.now = ops.now ?? (() => Date.now());
+    this.now = ops.now ?? Date.now;
     this.log = ops.log ?? debugLog;
-    this.throttleMs = ops.throttleMs ?? DEFAULT_THROTTLE_MS;
+    this.throttleMs = ops.throttleMs ?? 600;
   }
 
-  get cardMessageId(): string | undefined {
-    return this.messageId;
-  }
+  get cardMessageId() { return this.batch?.messageId; }
+  get phase() { return this.batch?.messageId ? "live" : this.closed ? "closed" : "idle"; }
 
-  get phase(): CardState {
-    return this.state;
-  }
+  /** 等待已经入队的网络动作，不推进节流时钟。 */
+  flush(): Promise<void> { return this.queue; }
 
-  /** 等待已排队的异步卡片操作（供单测与收尾使用） */
-  flush(): Promise<void> {
-    return this.queue;
-  }
-
-  private enabled(): boolean {
-    try {
-      return this.ops.isEnabled ? this.ops.isEnabled() : true;
-    } catch {
-      return true;
-    }
-  }
-
-  /** 监视器推送最新视图（只在卡片处于 live 时刷新） */
   setView(view: SubagentStatusView): void {
     if (this.disposed) return;
-    this.view = view;
-    if (this.state === "live") {
-      if (view.activeCount === 0) this.enqueue(() => this.finalize(view));
-      else this.enqueue(() => this.pushIfNeeded(false));
-    }
-  }
-
-  /** 用户发来新消息 / 新一轮开始前调用：冻结状态卡，避免多张卡同时写同一个子任务 */
-  beforeTurn(): void {
-    if (this.disposed || this.state !== "live" || !this.messageId) return;
-    this.state = "frozen";
-    this.enqueue(() => this.pushFrozen());
-  }
-
-  /** 一轮结束后调用：还有活跃子任务就开卡/恢复更新，否则收尾 */
-  afterTurn(view: SubagentStatusView): void {
-    if (this.disposed) return;
-    this.view = view;
-    if (!this.enabled()) {
-      if (this.messageId && this.state !== "closed") this.enqueue(() => this.finalize(view));
+    let batch = this.batch;
+    if (!batch && !hasSubagentWork(view)) return;
+    if (this.ops.isEnabled?.() === false) {
+      if (batch) this.close(batch, "interrupted");
       return;
     }
-    if (view.activeCount > 0) {
-      if (this.state === "idle" || this.state === "closed") {
-        this.enqueue(() => this.openLive(view));
-        return;
-      }
-      if (this.state === "frozen") {
-        this.state = "live";
-        this.enqueue(() => this.pushIfNeeded(true));
-      }
+    if (!batch) {
+      batch = {
+        view, peak: 0, lowerBound: false, failed: false, trackingGap: false,
+        nextPushAt: 0, queued: false, retries: 0,
+      };
+      this.batch = batch;
+      this.closed = false;
+      // 开卡请求也需要纳入退出收尾，不能等飞书回包才登记。
+      registerLiveCard(this);
+    }
+    // 一路失联之后，其余分支的正常结束不能证明整批都完成。仍显示已知人数和峰值下限。
+    batch.trackingGap ||= Boolean(view.unavailable);
+    batch.view = batch.trackingGap ? { ...view, truncated: true } : view;
+    batch.peak = Math.max(batch.peak, countRunning(view));
+    batch.lowerBound ||= batch.trackingGap || Boolean(view.truncated && hasSubagentWork(view));
+    batch.failed ||= view.hasFailure;
+    if (!hasSubagentWork(view)) {
+      this.close(batch, batch.trackingGap ? "interrupted" : "done");
       return;
     }
-    if (this.state === "live" || this.state === "frozen") this.enqueue(() => this.finalize(view));
+    this.schedule(batch);
   }
 
-  private enqueue(task: () => Promise<void>): void {
-    this.queue = this.queue.then(task).catch((error) => {
-      this.log("feishu.subagent.card_task_error", {
-        key: this.runId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+  /** 主回复与人数卡独立，轮次切换不冻结；结束时仅校准最后一帧。 */
+  afterTurn(view: SubagentStatusView): void { this.setView(view); }
+
+  private enqueue(task: () => Promise<void>) {
+    this.queue = this.queue.then(task).catch(error => {
+      this.log("feishu.subagent.card_task_error", { key: this.runId, error: String(error) });
     });
   }
 
-  private async openLive(view: SubagentStatusView): Promise<void> {
-    if (this.disposed || this.opening || this.messageId) return;
-    this.opening = true;
-    try {
-      const card = renderSubagentStatusCard(view, { phase: "active", now: this.now() });
-      const messageId = await this.ops.openCard(card);
-      if (this.disposed) return;
-      if (!messageId) {
-        this.log("feishu.subagent.card_open_failed", { key: this.runId });
-        this.state = "idle";
-        return;
-      }
-      this.messageId = messageId;
-      this.state = "live";
-      this.lastRendered = JSON.stringify(card);
-      this.lastPushAt = this.now();
-      registerLiveCard(this);
-      this.log("feishu.subagent.card_opened", {
-        key: this.runId,
-        messageId,
-        active: view.activeCount,
-      });
-    } catch (error) {
-      this.state = "idle";
-      this.log("feishu.subagent.card_open_error", {
-        key: this.runId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      this.opening = false;
-    }
+  private later(batch: Batch, delay: number) {
+    if (batch.timer || batch !== this.batch) return;
+    batch.timer = setTimeout(() => {
+      batch.timer = undefined;
+      if (batch === this.batch) this.schedule(batch);
+    }, delay);
+    batch.timer.unref?.();
   }
 
-  private async pushIfNeeded(force: boolean): Promise<void> {
-    if (this.disposed || this.state !== "live" || !this.messageId) return;
-    if (!this.enabled()) return;
-    const now = this.now();
-    if (!force && now - this.lastPushAt < this.throttleMs) return;
-    const card = renderSubagentStatusCard(this.view, { phase: "active", now });
-    const rendered = JSON.stringify(card);
-    if (!force && rendered === this.lastRendered) return;
-    const messageId = this.messageId;
-    try {
-      await this.ops.updateCard(messageId, card);
-      if (this.disposed) return;
-      this.lastRendered = rendered;
-      this.lastPushAt = now;
-      this.log("feishu.subagent.card_updated", {
-        key: this.runId,
-        messageId,
-        active: this.view.activeCount,
-      });
-    } catch (error) {
-      this.log("feishu.subagent.card_update_error", {
-        key: this.runId,
-        messageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+  private schedule(batch: Batch) {
+    if (batch.queued) return;
+    const delay = batch.nextPushAt - this.now();
+    if (delay > 0) {
+      this.later(batch, delay);
+      return;
     }
-  }
-
-  private async pushFrozen(): Promise<void> {
-    if (this.disposed || !this.messageId) return;
-    const card = renderSubagentStatusCard(this.view, { phase: "frozen", now: this.now() });
-    const messageId = this.messageId;
-    try {
-      await this.ops.updateCard(messageId, card);
-      this.lastRendered = JSON.stringify(card);
-      this.lastPushAt = this.now();
-      this.log("feishu.subagent.card_frozen", { key: this.runId, messageId });
-    } catch (error) {
-      this.log("feishu.subagent.card_freeze_error", {
-        key: this.runId,
-        messageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  private async finalize(view: SubagentStatusView): Promise<void> {
-    if (this.disposed) return;
-    const messageId = this.messageId;
-    unregisterLiveCard(this);
-    if (messageId) {
-      const card = renderSubagentStatusCard(view, { phase: "done", now: this.now() });
+    batch.queued = true;
+    const first = batch.view;
+    this.enqueue(async () => {
+      batch.queued = false;
+      if (batch.messageId && batch !== this.batch) return;
+      // 极短任务可能已经进入终态：仍以首帧开卡，排在后面的 close 负责原地收尾。
+      const view = batch === this.batch ? batch.view : first;
+      const card = renderSubagentStatusCard(view, { phase: "active" });
+      const rendered = JSON.stringify(card);
+      if (rendered === batch.lastRendered) return;
+      const remaining = batch.nextPushAt - this.now();
+      if (remaining > 0) return this.later(batch, remaining);
+      const opening = !batch.messageId;
       try {
-        await this.ops.updateCard(messageId, card);
-        this.log("feishu.subagent.card_finished", {
-          key: this.runId,
-          messageId,
-          hasFailure: view.hasFailure,
+        if (batch.messageId) await this.ops.updateCard(batch.messageId, card);
+        else {
+          batch.messageId = await this.ops.openCard(card);
+          if (!batch.messageId) throw new Error("飞书未返回消息 ID");
+        }
+        batch.lastRendered = rendered;
+        batch.retries = 0;
+        // 从「正在派发」切到首个真实人数不额外等待节流窗口。
+        batch.nextPushAt = this.now() + (opening && !view.activeCount ? 0 : this.throttleMs);
+        this.log(opening ? "feishu.subagent.card_opened" : "feishu.subagent.card_updated", {
+          key: this.runId, messageId: batch.messageId, running: countRunning(view), queued: view.activeCount - countRunning(view),
         });
       } catch (error) {
-        this.log("feishu.subagent.card_finish_error", {
-          key: this.runId,
-          messageId,
-          error: error instanceof Error ? error.message : String(error),
+        this.log(opening ? "feishu.subagent.card_open_error" : "feishu.subagent.card_update_error", {
+          key: this.runId, messageId: batch.messageId, error: String(error),
         });
+        // 不阻断模型。没有后续事件时也补一次；持续失败时只允许新状态触发限速重试。
+        batch.nextPushAt = this.now() + this.throttleMs;
+        if (batch.retries++ === 0) this.later(batch, Math.max(1000, this.throttleMs));
       }
-    }
-    this.messageId = undefined;
-    this.state = "closed";
-    this.lastRendered = "";
+    });
   }
 
-  /** LiveCardSink：进程退出时由 live-cards.finishLiveCards 调用，把卡片翻成明确终态 */
-  async finish(_status: "done" | "failed" | "stopped", note?: string): Promise<void> {
-    const messageId = this.messageId;
-    unregisterLiveCard(this);
-    this.messageId = undefined;
-    this.state = "closed";
-    if (!messageId) return;
-    const card = {
-      config: { wide_screen_mode: true, update_multi: true },
-      header: { template: "grey", title: { tag: "plain_text", content: "🤖 后台子任务（桥接已重启）" } },
-      elements: [
-        {
-          tag: "div",
-          text: { tag: "lark_md", content: note || "桥接已重启，后台子任务状态未知，请重新打开会话查看。" },
-        },
-      ],
-    };
-    try {
-      await this.ops.updateCard(messageId, card);
-    } catch (error) {
-      this.log("feishu.subagent.card_exit_update_error", {
-        key: this.runId,
-        messageId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+  private close(batch: Batch, phase: "done" | "interrupted" | "restart") {
+    this.batch = undefined;
+    this.closed = true;
+    if (batch.timer) clearTimeout(batch.timer);
+    this.enqueue(async () => {
+      try {
+        if (!batch.messageId) return;
+        const card = renderSubagentStatusCard({ ...batch.view, hasFailure: batch.failed }, {
+          phase, peak: batch.peak, lowerBound: batch.lowerBound,
+        });
+        // 终态更新是幂等的；重试仍写同一消息，不另发通知。
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            await this.ops.updateCard(batch.messageId, card);
+            this.log("feishu.subagent.card_finished", { key: this.runId, messageId: batch.messageId, phase, peak: batch.peak });
+            break;
+          } catch (error) {
+            this.log("feishu.subagent.card_finish_error", { key: this.runId, messageId: batch.messageId, attempt, error: String(error) });
+          }
+        }
+      } finally {
+        if (!this.batch) unregisterLiveCard(this);
+      }
+    });
   }
 
-  dispose(): void {
-    if (this.disposed) return;
+  /** 重启或会话替换不等于任务已完成。仍需等在途开卡拿到 ID。 */
+  finish(_status: "done" | "failed" | "stopped", _note?: string): Promise<void> {
+    this.stop("restart");
+    return this.flush();
+  }
+
+  dispose(): void { this.stop("interrupted"); }
+
+  private stop(phase: "interrupted" | "restart") {
     this.disposed = true;
-    unregisterLiveCard(this);
-    this.messageId = undefined;
-    this.state = "closed";
+    if (this.batch) this.close(this.batch, phase);
   }
 }

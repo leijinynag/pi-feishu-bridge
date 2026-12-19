@@ -7,14 +7,18 @@
  *    所以不同会话的状态天然隔离。
  * 2. 兜底：同一 eventBus 上的 pi-subagents in-process RPC（`subagents:rpc:v1:*`），在 ready 时播种、
  *    快照断流超时后按一次 status（带超时与在途合并）。
- * 3. 事件 `subagent:jobs-changed` 等只作为「该重读了」的提示，不作为状态增量。
+ * 3. jobs-changed 等只触发合并补读；前台调用由 SDK 事件与 task:subagent:lifecycle 补齐。
  *
  * 所有回调带 disposed 守卫；异常只 debugLog，不向调用方抛。
  */
 import { randomUUID } from "node:crypto";
 import type { EventBus } from "@earendil-works/pi-coding-agent";
 import { debugLog } from "../../feishu/debug.ts";
+import { SubagentDispatches } from "./subagent-dispatch.ts";
 import {
+  countRunning,
+  hasSubagentWork,
+  liveNode,
   parseSubagentSnapshot,
   parseSubagentWidgetContent,
   snapshotFromFleet,
@@ -60,6 +64,12 @@ export class SubagentStatusMonitor {
   private disposed = false;
   private snapshot: SubagentSnapshot | undefined;
   private view: SubagentStatusView = EMPTY_VIEW;
+  private background: SubagentStatusView = EMPTY_VIEW;
+  private readonly dispatches = new SubagentDispatches();
+  private readonly awaiting = new Map<string, ReturnType<typeof setTimeout>>();
+  private widgetRevision = 0;
+  private refreshPending = false;
+  private cancelRequest?: () => void;
   private lastViewSignature = "";
   private lastWidgetAt = 0;
   private lastSnapshotAt = 0;
@@ -96,8 +106,19 @@ export class SubagentStatusMonitor {
     const bus = this.bus;
     if (!bus) return;
     this.listen(RPC_READY_EVENT, (payload) => this.handleReady(payload));
+    this.listen("task:subagent:lifecycle", payload => {
+      if (this.disposed) return;
+      const change = this.dispatches.lifecycle(payload);
+      if (change) this.publish("foreground", change.failed);
+    });
     for (const event of BRIDGE_EVENTS) {
-      this.listen(event, () => this.scheduleRefresh());
+      this.listen(event, payload => {
+        if (event === "subagent:async-complete") {
+          const data = payload as { runId?: string; id?: string; success?: boolean };
+          if (this.resolveHandoff(data?.runId ?? data?.id)) this.publish(event, data.success === false);
+        }
+        this.scheduleRefresh();
+      });
     }
   }
 
@@ -144,12 +165,43 @@ export class SubagentStatusMonitor {
     this.applySnapshot(parsed, "widget");
   }
 
+  /** 前台工具在 widget 之前就能告知派发。后台工具的 end 仅表示收到回执，不是子代理已结束。 */
+  handleSessionEvent(event: Record<string, unknown>): void {
+    if (this.disposed) return;
+    const change = this.dispatches.handle(event);
+    if (!change) return;
+    const id = change.asyncId;
+    if (id && !this.snapshot?.runs.some(run => run.id === id) && !this.awaiting.has(id)) {
+      // 异步回执比首帧先到：暂留这一批，等快照接手。断流时只能报告未知，不能宣称成功。
+      const timer = setTimeout(() => {
+        if (!this.resolveHandoff(id)) return;
+        this.log("feishu.subagent.handoff_timeout", { key: this.key });
+        this.publish("handoff-timeout", false, true);
+      }, STALE_AFTER_MS);
+      timer.unref?.();
+      this.awaiting.set(id, timer);
+      this.scheduleRefresh();
+    }
+    this.publish(String(event.type), change.failed);
+  }
+
+  private resolveHandoff(id?: string): boolean {
+    if (!id || !this.awaiting.has(id)) return false;
+    clearTimeout(this.awaiting.get(id));
+    return this.awaiting.delete(id);
+  }
+
   private scheduleRefresh() {
-    if (this.disposed || this.refreshTimer) return;
+    if (this.disposed || this.refreshTimer || !this.ready || !this.capabilities.status) return;
+    if (this.rpcInFlight) {
+      this.refreshPending = true;
+      return;
+    }
+    const delay = Math.max(REFRESH_DEBOUNCE_MS, this.lastRpcAt + RPC_MIN_INTERVAL_MS - this.now());
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = undefined;
       this.requestStatus("event");
-    }, REFRESH_DEBOUNCE_MS);
+    }, delay);
     this.refreshTimer.unref?.();
   }
 
@@ -159,7 +211,7 @@ export class SubagentStatusMonitor {
     if (reason !== "ready" && now - this.lastRpcAt < RPC_MIN_INTERVAL_MS) return;
     this.rpcInFlight = true;
     this.lastRpcAt = now;
-    const requestedAt = now;
+    const revision = this.widgetRevision;
     const requestId = `feishu-subagents-${randomUUID()}`;
     const replyEvent = `${RPC_REPLY_PREFIX}${requestId}`;
     let settled = false;
@@ -172,8 +224,13 @@ export class SubagentStatusMonitor {
       try {
         if (typeof offReply === "function") offReply();
       } catch {}
+      this.cancelRequest = undefined;
       this.rpcInFlight = false;
       if (this.disposed) return;
+      if (this.refreshPending) {
+        this.refreshPending = false;
+        this.scheduleRefresh();
+      }
       if (!reply || typeof reply !== "object") {
         this.log("feishu.subagent.rpc_timeout", { key: this.key, reason });
         return;
@@ -188,9 +245,10 @@ export class SubagentStatusMonitor {
         });
         return;
       }
-      this.applyStatusData(envelope.data, requestedAt, reason);
+      if (revision === this.widgetRevision) this.applyStatusData(envelope.data, reason);
     };
     try {
+      this.cancelRequest = () => finish(undefined);
       offReply = this.bus.on(replyEvent, (reply) => finish(reply));
       timer = setTimeout(() => finish(undefined), RPC_TIMEOUT_MS);
       timer.unref?.();
@@ -211,10 +269,8 @@ export class SubagentStatusMonitor {
     }
   }
 
-  private applyStatusData(data: unknown, requestedAt: number, reason: string) {
+  private applyStatusData(data: unknown, reason: string) {
     if (this.disposed || !data || typeof data !== "object") return;
-    // widget 推送比这次 RPC 更新：不要用旧 RPC 覆盖新快照
-    if (this.snapshot && this.lastWidgetAt > requestedAt) return;
     const payload = data as { asyncSnapshot?: unknown; fleet?: unknown };
     const snapshot = parseSubagentSnapshot(payload.asyncSnapshot);
     if (snapshot) {
@@ -223,7 +279,7 @@ export class SubagentStatusMonitor {
       return;
     }
     const fallback = snapshotFromFleet(payload.fleet);
-    if (fallback && this.view.activeCount === 0) {
+    if (fallback && (!this.snapshot || !this.capabilities.asyncStatusSnapshot)) {
       this.lastSnapshotAt = this.now();
       this.applySnapshot(fallback, `rpc-fleet:${reason}`);
     }
@@ -231,23 +287,38 @@ export class SubagentStatusMonitor {
 
   private applySnapshot(snapshot: SubagentSnapshot, source: string) {
     if (this.disposed) return;
+    // 同一毫秒内的 widget 也必须胜过已经在途的 RPC；不能用墙钟比较先后。
+    if (source.startsWith("widget")) this.widgetRevision++;
+    const previous = new Set((this.snapshot?.runs ?? []).filter(liveNode).map(run => run.id));
+    for (const run of snapshot.runs) {
+      if (this.resolveHandoff(run.id)) previous.add(run.id);
+    }
     this.snapshot = snapshot;
     this.lastSnapshotAt = this.now();
-    const view = summarizeSubagentSnapshot(snapshot);
+    const { hasFailure, ...background } = summarizeSubagentSnapshot(snapshot, previous);
+    // 失败属于当前批次的一次事件，不能随缓存带进下一次前台调用。
+    this.background = { ...background, hasFailure: false };
+    this.publish(source, hasFailure);
+  }
+
+  private publish(source: string, failed = false, unavailable = false) {
+    if (this.disposed) return;
+    const view = this.dispatches.merge(this.background);
+    view.hasFailure = failed;
+    view.unavailable = unavailable;
+    if (this.awaiting.size) view.coordinating = true;
     this.view = view;
-    const signature = JSON.stringify(view.active.map((entry) => [entry.id, entry.state, entry.activity ?? ""]));
-    if (signature !== this.lastViewSignature) {
-      this.lastViewSignature = signature;
-      this.log("feishu.subagent.view_changed", {
-        key: this.key,
-        source,
-        active: view.activeCount,
-        entries: view.active.slice(0, 5).map((entry) => `${entry.agent}:${entry.state}:${entry.activity ?? ""}`),
-      });
-    }
     this.syncStaleTimer();
+    const signature = JSON.stringify([view.active.map(entry => [entry.id, entry.state]),
+      view.coordinating, view.requested, view.truncated, failed, unavailable]);
+    if (signature === this.lastViewSignature) return;
+    this.lastViewSignature = signature;
+    const running = countRunning(view);
+    this.log("feishu.subagent.view_changed", {
+      key: this.key, source, running, queued: view.activeCount - running, coordinating: view.coordinating,
+    });
     try {
-      this.onView?.(view, snapshot, source);
+      this.onView?.(view, this.snapshot, source);
     } catch (error) {
       this.log("feishu.subagent.on_view_error", {
         key: this.key,
@@ -258,7 +329,7 @@ export class SubagentStatusMonitor {
 
   /** 快照断流兜底：只有存在活跃子任务时才开 5s 检查，且 10s 没有新快照才补一次 RPC status */
   private syncStaleTimer() {
-    if (this.view.activeCount > 0) {
+    if (hasSubagentWork(this.background) || this.awaiting.size) {
       if (this.staleTimer) return;
       this.staleTimer = setInterval(() => {
         if (this.disposed) return;
@@ -278,6 +349,9 @@ export class SubagentStatusMonitor {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.cancelRequest?.();
+    for (const timer of this.awaiting.values()) clearTimeout(timer);
+    this.awaiting.clear();
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = undefined;
     if (this.staleTimer) clearInterval(this.staleTimer);

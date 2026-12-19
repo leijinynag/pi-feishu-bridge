@@ -5,7 +5,7 @@ import { SessionManager, type AgentSession, type SessionInfo } from "@earendil-w
 import { STATE_PATH, writeJson } from "../../feishu/config.ts";
 import type { CompactConversationResult, ContextUsage, ConversationStatus } from "../../feishu/runtime.ts";
 import { resolveWorkspacePath } from "../../feishu/workspace.ts";
-import { PiSessionHost } from "./pi-session-host.ts";
+import { parentConversationKey, PiSessionHost } from "./pi-session-host.ts";
 import { debugLog } from "../../feishu/debug.ts";
 import type { ResumeScope, ResumeSessionPage } from "../../feishu/cards.ts";
 import { normalizeThinkingLevels, type ThinkingStatus } from "../../feishu/thinking.ts";
@@ -114,15 +114,29 @@ export abstract class PiSessionCommands extends PiSessionHost {
     return next;
   }
 
-  async newConversation(key: string, onReply: (text: string) => Promise<void>) {
+  async newConversation(key: string, onReply: (text: string) => Promise<void>, { resetModel = false } = {}) {
     const previous = this.previousTurn(key);
     const next = previous.then(async () => {
       await this.disposeSessionAsync(key);
-      delete this.state.sessions[key];
-      writeJson(STATE_PATH, this.state);
-      await onReply("已创建新会话。旧会话历史已保留，下一条消息会从新上下文开始。");
+      // 同步写入同一份快照，成功后再替换内存，避免写盘失败时丢掉原绑定。
+      const sessions = { ...this.state.sessions };
+      const models = { ...this.state.models };
+      delete sessions[key];
+      if (resetModel) {
+        // 话题缺项会重新继承群模型，显式 /new 只记录跟随工作区，不固定某个模型。
+        if (parentConversationKey(key)) models[key] = null;
+        else delete models[key];
+      }
+      const state = { ...this.state, sessions, models };
+      writeJson(STATE_PATH, state);
+      this.state = state;
+      await onReply(resetModel
+        ? "已新建会话，旧历史已保留。下一条消息将使用当前工作区默认的模型和思考强度。"
+        : "已创建新会话。旧会话历史已保留，下一条消息会从新上下文开始。");
     }).catch(async (error) => {
-      await onReply(`Pi error: ${error instanceof Error ? error.message : String(error)}`);
+      const message = error instanceof Error ? error.message : String(error);
+      debugLog("feishu.pi.new_conversation_failed", { key, resetModel, error: message });
+      await onReply(`Pi error: ${message}`);
     });
     this.queues.set(key, next);
     await next;
@@ -247,7 +261,7 @@ export abstract class PiSessionCommands extends PiSessionHost {
       writeJson(STATE_PATH, this.state);
 
       await this.disposeSessionAsync(key);
-      await onReply(`已切换到 ${provider}/${modelId}。当前飞书会话后续都会使用这个模型。`);
+      await onReply(`已切换到 ${provider}/${modelId}。发送 /new 可恢复工作区默认模型和思考强度。`);
     }).catch(async (error) => {
       await onReply(`Pi error: ${error instanceof Error ? error.message : String(error)}`);
     });

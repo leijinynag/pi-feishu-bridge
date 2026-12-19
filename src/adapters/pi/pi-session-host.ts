@@ -1,6 +1,5 @@
 /** 每个飞书会话独立加载 Pi、管理模型及订阅；会话替换时一起释放。 */
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, statSync } from "node:fs";
 import * as PiSdk from "@earendil-works/pi-coding-agent";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import {
@@ -8,6 +7,7 @@ import {
   DefaultResourceLoader,
   getAgentDir,
   SessionManager,
+  SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { FeishuBridgeRuntime } from "../../feishu/bridge-runtime.ts";
 import { CHILD_SESSION_ENV, ensureRoot, loadConfig, readJson, STATE_PATH, writeJson } from "../../feishu/config.ts";
@@ -47,8 +47,6 @@ export abstract class PiSessionHost extends PiSessionTools {
   private readonly sessionFileStats = new Map<string, { mtimeMs: number; size: number }>();
   protected readonly queues = new Map<string, Promise<void>>();
   private modelRuntimePromise: Promise<ModelRuntimeAdapter> | undefined;
-  private defaultProvider: string | undefined;
-  private defaultModelId: string | undefined;
   protected state: FeishuState;
   protected readonly cwd: string;
   protected readonly bridge?: FeishuBridgeRuntime;
@@ -150,27 +148,6 @@ export abstract class PiSessionHost extends PiSessionTools {
     this.state.sessions ||= {};
     this.state.models ||= {};
     this.state.workspaces ||= {};
-    this.loadSettingsDefault();
-  }
-
-  /**
-   * Read default model for fallback in getSelectedModel.
-   * 默认链与本地 `pi` 一致：项目 `<cwd>/.pi/settings.json` → agent 全局 settings.json。
-   */
-  private loadSettingsDefault() {
-    for (const settingsPath of [
-      join(this.cwd, ".pi", "settings.json"),
-      join(getAgentDir(), "settings.json"),
-    ]) {
-      try {
-        const settings = JSON.parse(readFileSync(settingsPath, "utf-8"));
-        if (settings.defaultProvider && settings.defaultModel) {
-          this.defaultProvider = settings.defaultProvider;
-          this.defaultModelId = settings.defaultModel;
-          return;
-        }
-      } catch {}
-    }
   }
 
   getWorkspace(key: string) {
@@ -215,6 +192,8 @@ export abstract class PiSessionHost extends PiSessionTools {
    * （2026-12-16 黄智样：BD 群话题回复变成 deepseek）。
    */
   private async resolveInheritedModel(key: string) {
+    // 用户在话题里主动 /new 后，预览和实际建会话都跳过群模型。
+    if (this.state.models?.[key] === null) return undefined;
     const parentKey = parentConversationKey(key);
     if (!parentKey) return undefined;
     return this.resolveExplicitModel(parentKey);
@@ -228,9 +207,15 @@ export abstract class PiSessionHost extends PiSessionTools {
     // 话题会话没有自己的模型设置时，继承群主会话的模型，再回落设置默认
     const inherited = await this.resolveInheritedModel(key);
     if (inherited) return inherited;
-    // Check settings default model before falling back to first available
-    if (this.defaultProvider && this.defaultModelId) {
-      const defaultModel = modelRuntime.getModel(this.defaultProvider, this.defaultModelId);
+    // 与 createAgentSession 一样，按当前会话绑定的工作区读取最新设置，不缓存启动目录的默认值。
+    const settings = SettingsManager.create(this.getWorkspace(key), getAgentDir());
+    for (const { scope } of settings.drainErrors()) {
+      debugLog("feishu.pi.model_settings_read_failed", { key, scope });
+    }
+    const provider = settings.getDefaultProvider();
+    const modelId = settings.getDefaultModel();
+    if (provider && modelId) {
+      const defaultModel = modelRuntime.getModel(provider, modelId);
       if (defaultModel && modelRuntime.hasConfiguredAuth(defaultModel)) {
         return defaultModel;
       }

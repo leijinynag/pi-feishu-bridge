@@ -112,7 +112,8 @@ export interface ConversationRuntime {
    */
   compactConversation(key: string, customInstructions?: string): Promise<CompactConversationResult>;
 
-  newConversation(key: string, onReply: (text: string) => Promise<void>): Promise<void>;
+  /** 用户主动 /new 时重置模型；定时任务和发版审查默认只重置上下文。 */
+  newConversation(key: string, onReply: (text: string) => Promise<void>, options?: { resetModel?: boolean }): Promise<void>;
 
   renameConversation?(key: string, title: string | undefined, onReply: (text: string) => Promise<void>): Promise<void>;
 

@@ -134,13 +134,14 @@ export type LearnApprovalConfig = {
 export type ModelSelection = {
   provider: string;
   id: string;
-  /** 思考强度档位（可选；Pi 存在会话内部，不在此持久化）。 */
+  /** 跟随手动选择的模型保存，主动 /new 时一起清除。 */
   thinkingLevel?: string;
 };
 
 export type FeishuState = {
   sessions: Record<string, string>;
-  models?: Record<string, ModelSelection>;
+  /** 话题缺项时继承群模型，null 表示主动 /new 后改为跟随工作区默认。 */
+  models?: Record<string, ModelSelection | null>;
   workspaces?: Record<string, string>;
 };
 

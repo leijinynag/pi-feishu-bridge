@@ -79,7 +79,7 @@ export async function handleFeishuCommand(
   if (command.name === "new") {
     await conversations.newConversation(key, async (reply) => {
       await transport.replyText(msg.messageId, reply);
-    });
+    }, { resetModel: true });
     return true;
   }
 

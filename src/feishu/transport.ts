@@ -13,7 +13,8 @@ import { createSanitizingSdkLogger } from "./sdk-logger.ts";
 import { sendLocalImage } from "./image-send.ts";
 import { sendLocalFile, uploadFile } from "./file-send.ts";
 import { readFileSync } from "node:fs";
-import { syncGroupStageAvatars } from "./group-stage.ts";
+import { join } from "node:path";
+import { syncGroupStageAvatars, watchStageChanges } from "./group-stage.ts";
 import { syncStageAnnouncements } from "./stage-announcement.ts";
 import { pruneExpiredDraft } from "./pool-draft.ts";
 import { autoSyncSlashCommands } from "./slash-commands.ts";
@@ -89,6 +90,11 @@ export class FeishuTransport {
   private readonly chatNameCache = new Map<string, string>();
   /** 群头像状态同步定时器（每 5 分钟扫一遍需求池） */
   private groupAvatarTimer: ReturnType<typeof setInterval> | undefined;
+  /** 需求池阶段监听的关闭函数（阶段变了立即同步，不等 5 分钟轮询） */
+  private groupStageWatchOff: (() => void) | undefined;
+  /** 群头像/播报同一班车的防重入：上一轮未完时下一轮置 pending，跑完再补一轮 */
+  private groupAvatarTickBusy = false;
+  private groupAvatarTickAgain = false;
   /** 本 bot 发出的消息 id，用于 alsoOnReply 判定 parent/root */
   private readonly botOutboundMessageIds = new Set<string>();
   private readonly botOutboundMessageOrder: string[] = [];
@@ -372,6 +378,8 @@ export class FeishuTransport {
       clearInterval(this.groupAvatarTimer);
       this.groupAvatarTimer = undefined;
     }
+    this.groupStageWatchOff?.();
+    this.groupStageWatchOff = undefined;
     // SDK 的 WSClient 没有 stop()，只有 close({force})：清 ping/重连/liveness 定时器并失效重连循环。
     // 旧写法 wsClient?.stop?.() 是静默 no-op，socket 与 ping 循环会继续活着。
     try { this.wsClient?.close?.({ force: true }); } catch {}
@@ -385,30 +393,49 @@ export class FeishuTransport {
   private startGroupAvatarSync() {
     if (this.groupAvatarTimer) return;
     const tick = () => {
-      void syncGroupStageAvatars(this, process.cwd()).catch((error: unknown) => {
+      // 防重入：5 分钟轮询与目录监听可能同时撞上；上一轮未完时记 pending，
+      // 跑完再补一轮（不然两次并发会重复发状态播报、重复 PUT 头像）。
+      if (this.groupAvatarTickBusy) {
+        this.groupAvatarTickAgain = true;
+        return;
+      }
+      this.groupAvatarTickBusy = true;
+      const cwd = process.cwd();
+      const avatarDone = syncGroupStageAvatars(this, cwd).catch((error: unknown) => {
         debugLog("feishu.group.avatar_sync_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-      // 状态播报与头像同一班车：都在「Pi 侧推进阶段」之后，桥接只能靠轮询发现
-      void syncStageAnnouncements(this, process.cwd()).catch((error: unknown) => {
+      // 状态播报与头像同一班车：都在「Pi 侧推进阶段」之后，桥接靠轮询/目录监听发现
+      const announceDone = syncStageAnnouncements(this, cwd).catch((error: unknown) => {
         debugLog("feishu.group.announce_sync_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-      // 需求草稿的过期清理：单文件、覆盖写，但放着不管会一直躺在 .pi/feishu 里误导人
-      try {
-        pruneExpiredDraft(process.cwd());
-      } catch (error) {
-        debugLog("feishu.pool_draft.prune_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+      void Promise.all([avatarDone, announceDone]).finally(() => {
+        // 需求草稿的过期清理：单文件、覆盖写，但放着不管会一直躺在 .pi/feishu 里误导人
+        try {
+          pruneExpiredDraft(cwd);
+        } catch (error) {
+          debugLog("feishu.pool_draft.prune_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        this.groupAvatarTickBusy = false;
+        if (this.groupAvatarTickAgain) {
+          this.groupAvatarTickAgain = false;
+          tick();
+        }
+      });
     };
     const firstTick = setTimeout(tick, 60_000);
     firstTick.unref?.();
     this.groupAvatarTimer = setInterval(tick, 5 * 60_000);
     this.groupAvatarTimer.unref?.();
+    // 阶段推进（kb_need_advance）发生在 Pi 侧，桥接拿不到事件；5 分钟轮询最多迟到 5 分钟。
+    // 2026-12-20 用户反馈「流转到测试中 群聊头像没改」：除了轮询兜底，再监听需求池目录，
+    // 阶段真的变了（快照变化）立刻跑同一班车。watch 失败只记日志，轮询兜底不变。
+    this.groupStageWatchOff = watchStageChanges(join(process.cwd(), "知识库", "需求池"), tick);
   }
 
   isRunning() {

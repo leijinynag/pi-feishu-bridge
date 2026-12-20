@@ -8,10 +8,11 @@
  *    对不上就重设；本地运行态状态文件的 `avatar_stage` 只是记录，不再单独作判据（不写 manifest）；
  * 4. `PUT` 返回 `code=0` 不代表头像真生效（实测传一个不存在的 image_key 也返回 code 0，
  *    群头像会被飞书回退成默认表情图），所以设置完必须再 GET 校验一次，校验不过不写标记；
- * 5. 由 transport 启动的定时器每 5 分钟扫一遍（`知识库/需求池/{分析中,开发中,测试中,待发布}`），
- *    所以 Pi 侧推进阶段（`kb_need_advance`）不需要回调桥接，下一轮自然跟上。
+ * 5. 由 transport 启动的定时器每 5 分钟扫一遍（`知识库/需求池/{分析中,开发中,测试中,待发布}`）兜底；
+ *    同时监听需求池目录（`watchStageChanges`）：阶段真的变了立刻同步，不等下一轮（
+ *    2026-12-20 用户反馈「流转到测试中 群聊头像没改」——5 分钟轮询最多迟到 5 分钟）。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debugLog } from "./debug.ts";
@@ -292,4 +293,75 @@ export async function syncGroupStageAvatars(
   }
   debugLog("feishu.group.avatar_synced", { checked: items.length, updated, failed });
   return { updated, failed };
+}
+
+/**
+ * 需求池当前的「群 → 阶段」快照（排序拼成一串，便于直接比较）。
+ * 只有快照变了（需求目录换了阶段、或群换了）才值得重跑头像/播报同步；
+ * 写文档、改设计稿会改 manifest，但不动阶段，不应该每次都触发 20 多个群的 GET。
+ */
+export function stageSnapshot(poolRoot: string): string {
+  return collectAvatarSyncItems(poolRoot)
+    .map((item) => `${item.chatId}\u0000${item.stage}`)
+    .sort()
+    .join("\n");
+}
+
+/** watch 依赖注入：单测注入假的 watch，不碰真实文件系统事件 */
+type WatchFn = typeof watch;
+
+/**
+ * 监听需求池的阶段变化，阶段真的变了就立即回调（2026-12-20 用户反馈：阶段流转后群头像没改）。
+ *
+ * 做法：watch `知识库/需求池`（递归），事件后防抖，重算「群 → 阶段」快照与基线比对，
+ * 真变了才回调。监听失败（目录不存在、平台不支持等）只记日志并返回空关闭函数，
+ * 5 分钟轮询兜底不变。
+ *
+ * 返回关闭函数。
+ */
+export function watchStageChanges(
+  poolRoot: string,
+  onChange: () => void,
+  opts: { debounceMs?: number; watchImpl?: WatchFn } = {},
+): () => void {
+  if (!existsSync(poolRoot)) return () => {};
+  const debounceMs = opts.debounceMs ?? 800;
+  const watchImpl = opts.watchImpl ?? watch;
+  // 先记基线再建监听：期间若刚好变化，下一次事件比对时仍会触发（最坏也有 5 分钟轮询兜底）
+  let baseline = stageSnapshot(poolRoot);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let watcher: FSWatcher;
+  const onEvent = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      const next = stageSnapshot(poolRoot);
+      if (next === baseline) return;
+      baseline = next;
+      onChange();
+    }, debounceMs);
+    timer.unref?.();
+  };
+  try {
+    watcher = watchImpl(poolRoot, { recursive: true }, onEvent);
+  } catch (error) {
+    debugLog("feishu.group.stage_watch_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return () => {};
+  }
+  watcher.on("error", (error: unknown) => {
+    debugLog("feishu.group.stage_watch_failed", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+  return () => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    try {
+      watcher.close();
+    } catch {
+      // 已关闭时 close 可能抛错，忽略即可
+    }
+  };
 }

@@ -8,9 +8,10 @@
  *    对不上就重设；本地运行态状态文件的 `avatar_stage` 只是记录，不再单独作判据（不写 manifest）；
  * 4. `PUT` 返回 `code=0` 不代表头像真生效（实测传一个不存在的 image_key 也返回 code 0，
  *    群头像会被飞书回退成默认表情图），所以设置完必须再 GET 校验一次，校验不过不写标记；
- * 5. 由 transport 启动的定时器每 5 分钟扫一遍（`知识库/需求池/{分析中,开发中,测试中,待发布}`）兜底；
+ * 5. 由 transport 启动的定时器每 5 分钟扫一遍（`知识库/需求池/{分析中,开发中,测试中,待发布,已发生产}`）兜底；
  *    同时监听需求池目录（`watchStageChanges`）：阶段真的变了立刻同步，不等下一轮（
  *    2026-12-20 用户反馈「流转到测试中 群聊头像没改」——5 分钟轮询最多迟到 5 分钟）。
+ *    已发生产也要换头像（2026-12-21 用户要求：上线后换成「已发布」图）。
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
@@ -19,20 +20,28 @@ import { debugLog } from "./debug.ts";
 import { readNeedRuntimeState, setNeedAvatarStage } from "./need-runtime-state.ts";
 import type { FeishuTransport } from "./transport.ts";
 
-/** 需要换头像的四个阶段（规划中不建群，已发生产群一般已解散） */
+/** 状态播报与建群用的四个推进阶段（`已发生产` 不发状态播报） */
 export const GROUP_STAGES = ["分析中", "开发中", "测试中", "待发布"] as const;
 export type GroupStage = (typeof GROUP_STAGES)[number];
 
+/**
+ * 群头像要跟随的阶段：四个推进阶段 + `已发生产`（上线后换成「已发布」图，2026-12-21 用户要求）。
+ * 与 GROUP_STAGES 分开：播报、建群只认四个推进阶段，不能把 600 多条已发生产历史一起播报。
+ */
+export const AVATAR_STAGES = [...GROUP_STAGES, "已发生产"] as const;
+export type AvatarStage = (typeof AVATAR_STAGES)[number];
+
 /** 阶段 → 图片文件名（英文 slug，避免中文文件名在打包/系统间转码出问题） */
-const STAGE_ASSET_SLUG: Record<GroupStage, string> = {
+const STAGE_ASSET_SLUG: Record<AvatarStage, string> = {
   分析中: "analysis",
   开发中: "dev",
   测试中: "test",
   待发布: "release",
+  已发生产: "released",
 };
 
 /** 头像图片的绝对路径（源码与 npm 包内路径一致） */
-export function avatarAssetPath(stage: GroupStage): string {
+export function avatarAssetPath(stage: AvatarStage): string {
   const slug = STAGE_ASSET_SLUG[stage];
   return fileURLToPath(new URL(`../../assets/group-avatar/${slug}.png`, import.meta.url));
 }
@@ -46,14 +55,14 @@ export function avatarCachePath(cwd: string): string {
   return join(cwd, ".pi", "feishu", "group-avatars.json");
 }
 
-type AvatarCache = Partial<Record<GroupStage, string>>;
+type AvatarCache = Partial<Record<AvatarStage, string>>;
 
 function readCache(file: string): AvatarCache {
   if (!existsSync(file)) return {};
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     const out: AvatarCache = {};
-    for (const stage of GROUP_STAGES) {
+    for (const stage of AVATAR_STAGES) {
       const key = parsed[stage];
       if (typeof key === "string" && key) out[stage] = key;
     }
@@ -77,7 +86,7 @@ function writeCache(file: string, cache: AvatarCache): void {
 /** 取（必要时上传）某阶段的 image_key；失败返回 undefined，调用方跳过本次 */
 async function ensureAvatarKey(
   transport: FeishuTransport,
-  stage: GroupStage,
+  stage: AvatarStage,
   cacheFile: string,
   cache: AvatarCache,
 ): Promise<string | undefined> {
@@ -134,7 +143,7 @@ async function putGroupAvatar(
   transport: FeishuTransport,
   chatId: string,
   imageKey: string,
-  stage: GroupStage,
+  stage: AvatarStage,
 ): Promise<boolean> {
   try {
     const res = await transport.requestApi<{ code?: number; msg?: string }>({
@@ -169,7 +178,7 @@ async function putGroupAvatar(
 export async function applyGroupStageAvatar(
   transport: FeishuTransport,
   chatId: string,
-  stage: GroupStage,
+  stage: AvatarStage,
   cacheFile: string,
   cache: AvatarCache = readCache(cacheFile),
 ): Promise<boolean> {
@@ -197,7 +206,7 @@ export async function applyGroupStageAvatar(
 export async function ensureGroupStageAvatar(
   transport: FeishuTransport,
   chatId: string,
-  stage: GroupStage,
+  stage: AvatarStage,
   cacheFile: string,
   cache: AvatarCache = readCache(cacheFile),
 ): Promise<boolean> {
@@ -217,7 +226,7 @@ export async function ensureGroupStageAvatar(
 export type AvatarSyncItem = {
   dir: string;
   chatId: string;
-  stage: GroupStage;
+  stage: AvatarStage;
   avatarStage?: string;
 };
 
@@ -229,7 +238,7 @@ export function planAvatarUpdates(items: AvatarSyncItem[]): AvatarSyncItem[] {
 /** 扫一遍需求池，收集「有群且头像阶段与所在阶段不一致」的任务 */
 export function collectAvatarSyncItems(poolRoot: string): AvatarSyncItem[] {
   const items: AvatarSyncItem[] = [];
-  for (const stage of GROUP_STAGES) {
+  for (const stage of AVATAR_STAGES) {
     const stageDir = join(poolRoot, stage);
     if (!existsSync(stageDir)) continue;
     let entries: string[] = [];

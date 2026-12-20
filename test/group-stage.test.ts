@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GROUP_STAGES,
+  AVATAR_STAGES,
   avatarAssetPath,
   avatarCachePath,
   collectAvatarSyncItems,
@@ -26,7 +27,7 @@ function makePool(): string {
   const base = mkdtempSync(join(tmpdir(), "pi-avatar-"));
   roots.push(base);
   const root = join(base, "需求池");
-  for (const stage of ["分析中", "开发中", "测试中", "待发布"]) {
+  for (const stage of AVATAR_STAGES) {
     mkdirSync(join(root, stage), { recursive: true });
   }
   return root;
@@ -48,18 +49,21 @@ test.after(() => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
 });
 
-test("TC-POOL-25 四个阶段各有图片资源，且能定位到文件", () => {
+test("TC-POOL-25 五个阶段各有图片资源，且能定位到文件", () => {
   assert.deepEqual([...GROUP_STAGES], ["分析中", "开发中", "测试中", "待发布"]);
-  for (const stage of GROUP_STAGES) {
+  // 头像阶段比播报阶段多一个「已发生产」（2026-12-21 用户要求：上线后群头像换成已发布）
+  assert.deepEqual([...AVATAR_STAGES], ["分析中", "开发中", "测试中", "待发布", "已发生产"]);
+  for (const stage of AVATAR_STAGES) {
     const file = avatarAssetPath(stage);
     assert.ok(file.endsWith(".png"), file);
     const size = statSync(file).size;
     assert.ok(size > 1000, `${stage} 图片疑似损坏：${size} 字节`);
   }
-  // 四个阶段用的是四张不同的图
-  const paths = new Set(GROUP_STAGES.map((stage) => avatarAssetPath(stage)));
-  assert.equal(paths.size, 4);
-  // 非法阶段名不算
+  // 五个阶段用的是五张不同的图
+  const paths = new Set(AVATAR_STAGES.map((stage) => avatarAssetPath(stage)));
+  assert.equal(paths.size, 5);
+  assert.ok(avatarAssetPath("已发生产").endsWith("released.png"));
+  // 非法阶段名不算（播报/建群仍只认四个推进阶段）
   assert.equal(isGroupStage("规划中"), false);
   assert.equal(isGroupStage("已发生产"), false);
   assert.equal(isGroupStage("开发中"), true);
@@ -103,6 +107,21 @@ test("TC-POOL-27 扫需求池：只收有 group_chat_id 的，坏文件跳过", 
 
 test("TC-POOL-28 image_key 缓存落在工作区 .pi/feishu 下", () => {
   assert.equal(avatarCachePath("/w/x"), "/w/x/.pi/feishu/group-avatars.json");
+});
+
+// 2026-12-21 用户要求：已发布生产的也要把对应群聊头像更新为「已发布」
+test("TC-POOL-172 已发生产目录的群也进头像同步，计划更新到已发布", () => {
+  const root = makePool();
+  writeManifest(join(root, "已发生产", "R-old"), { id: "R-old", group_chat_id: "oc_released" });
+  const items = collectAvatarSyncItems(root);
+  const hit = items.find((item) => item.chatId === "oc_released");
+  assert.ok(hit, "已发生产的群应被扫到");
+  assert.equal(hit.stage, "已发生产");
+  assert.ok(avatarAssetPath(hit.stage).endsWith("released.png"));
+  assert.deepEqual(
+    planAvatarUpdates(items).map((item) => item.chatId),
+    ["oc_released"],
+  );
 });
 
 // TC-POOL-79：改群头像必须用 PUT（PATCH 实测 404，写了也白写），且改完要回读校验

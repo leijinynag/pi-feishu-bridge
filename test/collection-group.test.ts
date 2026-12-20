@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyCollectionAssignment } from "../src/feishu/collection-provision.ts";
 import { handleDraftAddCard } from "../src/feishu/pool-intent-actions.ts";
+import { draftFixture } from "./pool-draft-fixture.ts";
 import { buildCollectionGroupName } from "../src/feishu/group-provision.ts";
 import type { FeishuTransport } from "../src/feishu/transport.ts";
 
@@ -164,13 +165,7 @@ test("TC-POOL-163 从版本集移出到普通集且原本无群：补建群、�
 test("TC-POOL-164 草稿入池到非版本集：建群、群名带集名、不带 v 前缀", async () => {
   const { root, pool } = makeWorkspace();
   mkdirSync(join(pool, "规划中"), { recursive: true });
-  const draftDir = join(root, ".pi", "feishu");
-  mkdirSync(draftDir, { recursive: true });
-  writeFileSync(
-    join(draftDir, "pool-draft.json"),
-    `${JSON.stringify({ title: "草稿任务", desc: "草稿任务的一句说明" }, null, 2)}\n`,
-    "utf8",
-  );
+  const draft = draftFixture(root, "draft-add", { title: "草稿任务", desc: "草稿任务的一句说明" });
   const calls: Call[] = [];
   const transport = makeTransport(calls);
   const sent: string[] = [];
@@ -179,9 +174,9 @@ test("TC-POOL-164 草稿入池到非版本集：建群、群名带集名、不�
     return { ok: true };
   };
   await handleDraftAddCard({
-    action: { chatId: "oc_chat", value: { op: "draft-add" }, formValue: { pool: "临时池", collection: "线上问题" } } as never,
+    action: { ...draft.action, formValue: { pool: "临时池", collection: "线上问题" } },
     transport,
-    cwd: root,
+    conversations: draft.conversations,
   });
   const creates = chatCreates(calls);
   assert.equal(creates.length, 1, `草稿入普通集也要建群：${JSON.stringify(calls)}`);

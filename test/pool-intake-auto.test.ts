@@ -12,7 +12,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -57,7 +57,7 @@ function makeTransport() {
     },
     createCard: async (_chatId: string, card: { body?: unknown }) => {
       calls.push({ kind: "card", payload: JSON.stringify(card) });
-      return true;
+      return "om_auto";
     },
   } as unknown as FeishuTransport;
   return { transport, calls };
@@ -76,13 +76,15 @@ test("TC-POOL-57 /set 无草稿时接管：带集名透传，有草稿或别的�
   assert.equal(plain.collection, undefined);
 
   // 有草稿 → 走老路径，卡片直接预填草稿内容
-  writePoolDraft(cwd, { desc: "已有草稿需求", doc: "## 背景" });
-  assert.equal(detectSetWithoutDraft("/set", cwd), undefined);
+  writePoolDraft(cwd, { desc: "已有草稿需求", doc: "## 背景" }, "pi-auto");
+  assert.equal(detectSetWithoutDraft("/set", cwd, "pi-auto"), undefined);
 
   // 别的命令、普通聊天都不接管
   assert.equal(detectSetWithoutDraft("/pool", cwd), undefined);
   assert.equal(detectSetWithoutDraft("/pool-add", cwd), undefined);
-  assert.equal(detectSetWithoutDraft("/set 这个集里都有啥任务", cwd), undefined);
+  // 解析器把 /set 后的字当作集名。只有当前会话已有草稿才直接走预填卡。
+  assert.equal(detectSetWithoutDraft("/set 这个集里都有啥任务", cwd, "pi-auto"), undefined);
+  assert.ok(detectSetWithoutDraft("/set 这个集里都有啥任务", cwd, "pi-other"));
   assert.equal(detectSetWithoutDraft("帮我看下 /set 怎么用", cwd), undefined);
 });
 
@@ -105,11 +107,17 @@ test("TC-POOL-59 交给 pi 的指令：要求 kb_pool_draft、带集名、禁止
 
 test("TC-POOL-60 跑完的收尾：草稿在就弹卡，草稿不在就明确回一句", async () => {
   const cwd = makeWorkspace();
-  const pending = { cwd, collection: "v1.3.6" };
+  const pending = detectSetWithoutDraft("/set v1.3.6", cwd)!;
+  const key = "p2p:ou_test";
+  const conversations = {
+    getSessionId: async () => "pi-auto",
+    getStatus: () => ({ cwd, hasActiveRun: false, activeStopped: false }),
+  };
 
   // 情况 1：这一轮 pi 没存草稿 → 不发卡，must 明确告诉用户
   const noDraft = makeTransport();
   await sendIntakeCardAfterDraft({
+    conversations, key, turnSessionId: "pi-auto",
     transport: noDraft.transport,
     chatId: "oc_p2p",
     messageId: "om_1",
@@ -121,9 +129,10 @@ test("TC-POOL-60 跑完的收尾：草稿在就弹卡，草稿不在就明确回
   assert.match(hint.payload, /没有生成需求草稿/);
 
   // 情况 2：草稿已落地 → 弹入集卡，卡片里能读到命令带的集名
-  writePoolDraft(cwd, { desc: "水果机体验优化", doc: "## 背景\n原文" });
+  writePoolDraft(cwd, { desc: "水果机体验优化", doc: "## 背景\n原文" }, "pi-auto");
   const withDraft = makeTransport();
   await sendIntakeCardAfterDraft({
+    conversations, key, turnSessionId: "pi-auto",
     transport: withDraft.transport,
     chatId: "oc_p2p",
     messageId: "om_2",
@@ -134,5 +143,26 @@ test("TC-POOL-60 跑完的收尾：草稿在就弹卡，草稿不在就明确回
   assert.match(card.payload, /水果机体验优化/);
   assert.match(card.payload, /v1\.3\.6/);
   // 卡片发出去之后草稿仍在（确认卡没提交前不许删，用户还能改主意）
-  assert.ok(poolDraftPath(cwd));
+  assert.ok(existsSync(poolDraftPath(cwd, "pi-auto")!));
+});
+
+test("自动整理期间切换会话、工作区或恢复有旧稿的会话，不能把别的草稿弹出来", async () => {
+  const cwd = makeWorkspace();
+  const key = "group:oc_x:thread:topic";
+  const { transport, calls } = makeTransport();
+  const started = detectSetWithoutDraft("/set", cwd, "pi-start")!;
+  const unbound = detectSetWithoutDraft("/set", cwd)!;
+  writePoolDraft(cwd, { desc: "其他会话", createdAt: new Date(Date.now() - 60000).toISOString() }, "pi-other");
+  const finish = (pending: typeof started, dir: string) => sendIntakeCardAfterDraft({
+    transport, key, pending, turnSessionId: "pi-start", chatId: "oc_x", messageId: "om_test",
+    conversations: { getSessionId: async () => "pi-other", getStatus: () => ({ cwd: dir, hasActiveRun: false, activeStopped: false }) },
+  });
+  await finish(started, cwd);
+  await finish(unbound, makeWorkspace());
+  await finish(unbound, cwd);
+  // 没有旧会话的 /set 只能展示实际执行该轮的 Pi 会话，不能靠写入时间推定归属。
+  writePoolDraft(cwd, { desc: "别的会话刚存的稿" }, "pi-other");
+  await finish(unbound, cwd);
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every((call) => call.kind === "text" && call.payload.includes("/set")));
 });

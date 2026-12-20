@@ -15,6 +15,7 @@ import { collectionMembers, poolRootOf, promoteToVersion } from "./requirement-p
 import { applyCollectionAssignment, applyCollectionDelete } from "./collection-provision.ts";
 import { createPanelTaskWithCollection } from "./pool-panel-new-task.ts";
 import { handleCollectionSetCard, handleDraftAddCard, handleNlNewCard, withInferredSubmitOp } from "./pool-intent-actions.ts";
+import type { DraftRuntime } from "./pool-draft-route.ts";
 import { provisionGroupsFor } from "./provision-groups.ts";
 import { isVersionClosed, matchExistingVersion } from "./versions.ts";
 import { syncFeedbackToPool } from "./feedback-intake.ts";
@@ -92,6 +93,7 @@ async function assignSafely(
 export async function handlePoolCardCallback(input: {
   action: FeishuCardAction;
   transport: FeishuTransport | undefined;
+  conversations?: DraftRuntime;
 }): Promise<Record<string, unknown> | undefined | false> {
   const { transport } = input;
   // 表单提交卡片的顶层 value 可能被飞书丢弃（2026-12-11：/set 点确认无反应），按按钮 name 兑底认回 op
@@ -387,7 +389,7 @@ export async function handlePoolCardCallback(input: {
           view: { title: "移出任务集", content: assigned.lines.join("\n") },
         });
       }
-      return await handlePoolPanelAction({ action, panelAction, cwd: process.cwd(), members });
+      return await handlePoolPanelAction({ action, panelAction, cwd: process.cwd(), members, conversations: input.conversations });
     }
 
     // 任务池「推进到版本」卡片提交：表单字段在 formValue 里（飞书 form_submit 的形态）
@@ -468,12 +470,12 @@ export async function handlePoolCardCallback(input: {
     // 逻辑已下沉到 pool-intent-actions.ts（本文件只做分派，避免顶过 500 行）
     const draftValue = action.value as { op?: string } | undefined;
     if (draftValue?.op === "draft-add") {
-      await handleDraftAddCard({ action, transport });
+      await handleDraftAddCard({ action, transport, conversations: input.conversations });
       return;
     }
     // `/set` 卡片：草稿 → 建任务 → 归集建群（集必填）
     if (draftValue?.op === "draft-set") {
-      await handleCollectionSetCard({ action, transport });
+      await handleCollectionSetCard({ action, transport, conversations: input.conversations });
       return;
     }
     const nlValue = action.value as { op?: string; session?: string; cwd?: string } | undefined;

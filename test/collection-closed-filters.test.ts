@@ -21,7 +21,7 @@ import { poolPanelStatsOf } from "../src/feishu/pool-panel-list.ts";
 import { buildPoolPanelCard } from "../src/feishu/pool-cards.ts";
 import { buildArgFormElements } from "../src/feishu/arg-forms.ts";
 import { sendCollectionIntakeCard } from "../src/feishu/pool-intent-actions.ts";
-import { writePoolDraft } from "../src/feishu/pool-draft.ts";
+import { draftFixture } from "./pool-draft-fixture.ts";
 import { readCollections, reopenCollection, writeCollectionsSafe } from "../src/feishu/collections.ts";
 import { createPlannedTask, moveTaskToCollection, runPoolCommand } from "../src/feishu/requirement-pool.ts";
 
@@ -137,11 +137,12 @@ test("TC-POOL-200 参数表单：目标集下拉只列活跃集，管理入口�
 test("TC-POOL-201 草稿入池卡与 /set 卡的下拉都不含已关闭集", async () => {
   const cwd = makeWorkspace();
   seedCollections(poolRoot(cwd));
-  writePoolDraft(cwd, { desc: "草稿：某个需求" });
+  const draft = draftFixture(cwd, "draft-add", { desc: "草稿：某个需求" });
 
   // 面板「草稿入池」卡
   const draftCard = await handlePoolPanelAction({
-    action: { messageId: "om_x", chatId: "oc_x", operatorOpenId: "ou_x", value: {} } as any,
+    action: { ...draft.action, value: { op: "draft-open" } },
+    conversations: draft.conversations,
     panelAction: { op: "draft-open" } as any,
     cwd,
   });
@@ -158,9 +159,11 @@ test("TC-POOL-201 草稿入池卡与 /set 卡的下拉都不含已关闭集", as
     },
     createCard: async (_chatId: string, card: any) => {
       cards.push(card);
+      return "om_set";
     },
   } as any;
-  await sendCollectionIntakeCard({ transport, chatId: "oc_x", messageId: "om_x", cwd });
+  await sendCollectionIntakeCard({ transport, chatId: "oc_chat", messageId: "om_x", cwd,
+    key: "group:oc_chat", conversations: draft.conversations });
   assert.equal(cards.length, 1, "有草稿时必须发出 /set 卡");
   const setJson = JSON.stringify(cards[0]);
   assert.ok(setJson.includes("活跃集"), setJson.slice(0, 300));

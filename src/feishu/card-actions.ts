@@ -253,7 +253,7 @@ export function createCardActionHandler(
 
     // 任务池相关回调（面板按钮 / 推进卡提交 / 设置页表单）统一在 pool-panel-callbacks.ts；
     // 这里只做一次分派：返回 false 说明不是池卡片，继续往下判断别的卡片类型。
-    const poolResult = await handlePoolCardCallback({ action, transport });
+    const poolResult = await handlePoolCardCallback({ action, transport, conversations });
     if (poolResult !== false) return poolResult;
 
     // feishu_ask 选择题：记录答案并原地刷新同一张卡

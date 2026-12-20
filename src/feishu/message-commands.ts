@@ -17,6 +17,7 @@ import { poolRootOf } from "./requirement-pool.ts";
 import { renderPoolPanel, renderTaskListPanel } from "./pool-panel-actions.ts";
 import type { PoolPanelPage } from "./pool-panel-types.ts";
 import { sendCollectionIntakeCard } from "./pool-intent-actions.ts";
+import { bindDraftCard } from "./pool-draft-route.ts";
 import { isTopicMessage, sendCommandCard } from "./command-card.ts";
 import { formatWsConnectionStatus } from "./ws-status.ts";
 import type { ConversationRuntime, McpSessionStatus } from "./runtime.ts";
@@ -244,6 +245,13 @@ export async function handleFeishuCommand(
     return true;
   }
 
+  // 绑定出站卡片而非触发命令的消息。原地翻页不会更换消息 ID。
+  const sendPoolPanel = async (card: object, cwd: string) => {
+    const sessionId = await conversations.getSessionId?.(key);
+    const messageId = await sendCommandCard({ transport, msg, card });
+    if (sessionId) bindDraftCard(conversations, messageId, { key, cwd, sessionId, chatId: msg.chatId });
+  };
+
   if (command.name === "stage-owners") {
     // 2026-12-03 起并入 /pool 面板「设置页」：选阶段 + 填姓名绑定，另有「解绑阶段 @ 人」。
     // 面板里不依赖 @ 语法，直接填姓名（后端去可见成员里反查 open_id），比群里 @ 更好用。
@@ -254,19 +262,15 @@ export async function handleFeishuCommand(
       return true;
     }
     // 话题群里必须回复原消息，否则面板掉到群主消息流、话题详情里看不到
-    await sendCommandCard({
-      transport,
-      msg,
-      card: renderPoolPanel(root, {
-        cwd,
-        page: "settings",
-        notice: {
-          level: "info",
-          content:
-            "`/stage-owners` 已并入 /pool 面板的「设置」页：「阶段固定 @ 人」绑定、「解绑阶段 @ 人」解除，不用再记命令。",
-        },
-      }),
-    });
+    await sendPoolPanel(renderPoolPanel(root, {
+      cwd,
+      page: "settings",
+      notice: {
+        level: "info",
+        content:
+          "`/stage-owners` 已并入 /pool 面板的「设置」页：「阶段固定 @ 人」绑定、「解绑阶段 @ 人」解除，不用再记命令。",
+      },
+    }), cwd);
     return true;
   }
 
@@ -281,7 +285,7 @@ export async function handleFeishuCommand(
     // /pool：发按钮面板。统计现算，卡片本身不读盘；
     // 首屏直接把「全部任务」清单带出来（用户要求：打开面板不仅展开任务二级菜单，还要自动查全部任务）
     if (command.command.kind === "panel") {
-      await sendCommandCard({ transport, msg, card: renderTaskListPanel(root, { cwd }) });
+      await sendPoolPanel(renderTaskListPanel(root, { cwd }), cwd);
       return true;
     }
 
@@ -289,6 +293,8 @@ export async function handleFeishuCommand(
     if (command.command.kind === "draft-set") {
       const hint = command.command.collection;
       await sendCollectionIntakeCard({
+        conversations,
+        key,
         transport,
         chatId: msg.chatId,
         messageId: msg.messageId,
@@ -311,18 +317,14 @@ export async function handleFeishuCommand(
         ? "collections"
         : "tasks";
     debugLog("feishu.pool.legacy_command", { command: typed, kind: command.command.kind });
-    await sendCommandCard({
-      transport,
-      msg,
-      card: renderPoolPanel(root, {
-        cwd,
-        page,
-        notice: {
-          level: "info",
-          content: `\`${typed}\` 已并入 /pool 面板：看清单、建任务、改说明、撤销推进、换池、归集、版本与任务集操作都在面板按钮里，不用再记命令。`,
-        },
-      }),
-    });
+    await sendPoolPanel(renderPoolPanel(root, {
+      cwd,
+      page,
+      notice: {
+        level: "info",
+        content: `\`${typed}\` 已并入 /pool 面板：看清单、建任务、改说明、撤销推进、换池、归集、版本与任务集操作都在面板按钮里，不用再记命令。`,
+      },
+    }), cwd);
     return true;
   }
 

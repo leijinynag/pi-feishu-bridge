@@ -119,6 +119,9 @@ export interface ConversationRuntime {
   /** 供 /status 使用 */
   getStatus(key: string): ConversationStatus;
 
+  /** 不创建会话；没有绑定则不读写任何草稿。 */
+  getSessionId?(key: string): Promise<string | undefined>;
+
   /** 只读当前 key 的已加载会话，不为状态查询启动 Pi 或连接 MCP。 */
   getMcpStatus?(key: string): McpSessionStatus | undefined;
 

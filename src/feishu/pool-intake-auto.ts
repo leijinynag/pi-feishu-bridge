@@ -13,7 +13,8 @@
  */
 import { existsSync } from "node:fs";
 import { parseBotCommand } from "./messages.ts";
-import { POOL_DRAFT_RELATIVE, readPoolDraft } from "./pool-draft.ts";
+import { readPoolDraft } from "./pool-draft.ts";
+import type { DraftRuntime } from "./pool-draft-route.ts";
 import { sendCollectionIntakeCard } from "./pool-intent-actions.ts";
 import { poolRootOf } from "./requirement-pool.ts";
 import { debugLog } from "./debug.ts";
@@ -25,9 +26,11 @@ export type PendingIntake = {
   collection?: string;
   /** 会话工作区根：卡片与草稿都按它定位，跑这一轮期间可能切换工作区，所以先记住 */
   cwd: string;
+  sessionId?: string;
+  startedAt: number;
 };
 
-export function detectSetWithoutDraft(text: string, cwd: string): PendingIntake | undefined {
+export function detectSetWithoutDraft(text: string, cwd: string, sessionId?: string): PendingIntake | undefined {
   const command = parseBotCommand(text);
   if (!command || command.name !== "requirement-pool") return undefined;
   if (command.command.kind !== "draft-set") return undefined;
@@ -35,20 +38,20 @@ export function detectSetWithoutDraft(text: string, cwd: string): PendingIntake 
   const root = poolRootOf(cwd);
   if (!root || !existsSync(root)) return undefined;
   // 有草稿就走老路径：卡片直接预填草稿里的任务名与正文
-  if (readPoolDraft(cwd)) return undefined;
-  return command.command.collection ? { collection: command.command.collection, cwd } : { cwd };
+  if (readPoolDraft(cwd, sessionId)) return undefined;
+  return { cwd, sessionId, startedAt: Date.now(), ...(command.command.collection ? { collection: command.command.collection } : {}) };
 }
 
 /** 改写后交给 pi 的提示词：要求它先把草稿落地，再让桥接弹卡 */
 export function buildIntakeDraftInstruction(input: { collection?: string }): string {
   const collection = (input.collection ?? "").trim();
   const lines = [
-    "【桥接提示，不是用户原话】用户刚发了 `/set`，但这个工作区现在没有需求草稿，所以没有可入任务集的东西。",
+    "【桥接提示，不是用户原话】用户刚发了 `/set`，但当前 Pi 会话没有需求草稿，所以没有可入任务集的东西。",
     "请你按下面三步做，不要反过来让用户再发一次 `/set`：",
     "1. 从本次会话里已经有结论的内容整理出一份需求草稿：desc 写一句任务名（≤20 字），doc 写清背景 / 要做的事 / 验收标准；",
     `2. 调用 kb_pool_draft 保存草稿${collection ? `，collection 填「${collection}」` : ""}；`,
     "3. 回一句话说明草稿已存，卡马上弹出。",
-    `如果这次会话还没形成可落地的需求（缺关键信息），不要编：直接说清还缺哪几点，不要调用 kb_pool_draft，也不要写 ${POOL_DRAFT_RELATIVE}。`,
+    "如果这次会话还没形成可落地的需求（缺关键信息），不要编：直接说清还缺哪几点，不要调用 kb_pool_draft，也不要手写草稿文件。",
   ];
   return lines.join("\n");
 }
@@ -59,6 +62,10 @@ export function buildIntakeDraftInstruction(input: { collection?: string }): str
  * 不抛异常：发卡失败只留痕 + 回一句人话，消息处理链路上的报错只会变成「飞书里没反应」。
  */
 export async function sendIntakeCardAfterDraft(input: {
+  /** 执行补稿的真实会话；未收到本轮回答时不能靠当前会话猜归属。 */
+  turnSessionId: string | undefined;
+  key: string;
+  conversations: DraftRuntime;
   transport: FeishuTransport;
   chatId: string;
   messageId: string;
@@ -68,8 +75,16 @@ export async function sendIntakeCardAfterDraft(input: {
   pending: PendingIntake;
 }): Promise<void> {
   const { transport, chatId, messageId, pending } = input;
-  const draft = readPoolDraft(pending.cwd);
-  if (!draft) {
+  const sessionId = await input.conversations.getSessionId?.(input.key);
+  if (!input.turnSessionId || sessionId !== input.turnSessionId ||
+      (pending.sessionId && sessionId !== pending.sessionId) ||
+      input.conversations.getStatus(input.key).cwd !== pending.cwd) {
+    await transport.sendText(chatId, "会话或工作区已切换，未发送其他会话的草稿。请回原会话发 /set。");
+    return;
+  }
+  const draft = readPoolDraft(pending.cwd, sessionId);
+  // 第一条命令就发 /set 时还没有 Pi ID，只接受本轮开始后才生成的草稿，不能捡到恢复会话的旧稿。
+  if (!draft || (!pending.sessionId && Date.parse(draft.createdAt) < pending.startedAt)) {
     debugLog("feishu.pool.intake_auto.no_draft", { chatId, collection: pending.collection });
     await transport.sendText(
       chatId,
@@ -79,6 +94,10 @@ export async function sendIntakeCardAfterDraft(input: {
   }
   try {
     await sendCollectionIntakeCard({
+      key: input.key,
+      conversations: input.conversations,
+      sessionId,
+      draftId: draft.draftId,
       transport,
       chatId,
       messageId,
@@ -87,7 +106,6 @@ export async function sendIntakeCardAfterDraft(input: {
       ...(input.topic ? { topic: true } : {}),
       ...(pending.collection ? { collectionHint: pending.collection } : {}),
     });
-    debugLog("feishu.pool.intake_auto.card_sent", { chatId, collection: pending.collection, title: draft.title });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     debugLog("feishu.pool.intake_auto.card_failed", { chatId, error: message });

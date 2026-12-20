@@ -125,7 +125,8 @@ export class FeishuMessageHandler {
           // 先用正则挡一道：只有真正的 `/set`（后面跟空白或结束）才去问工作区目录，
           // 否则 `/setup` 这类命令会白跑一次 getStatus（测试桩里没有这个方法，会直接抛）
           if (/^\/set(?:\s|$)/.test(text.trim())) {
-            pendingIntake = detectSetWithoutDraft(text, this.conversations.getStatus(key).cwd);
+            const sessionId = await this.conversations.getSessionId?.(key);
+            pendingIntake = detectSetWithoutDraft(text, this.conversations.getStatus(key).cwd, sessionId);
           }
           if (!pendingIntake) {
             const handled = await this.handleCommand(msg, key, text);
@@ -216,11 +217,14 @@ export class FeishuMessageHandler {
       });
       await card.start();
 
+      let turnSessionId: string | undefined;
       await this.conversations.promptWithImages(
         key,
         prompt,
         imageInputs,
         async (reply) => {
+          // 回答回调仍处于本轮串行队列内，离开队列后 /new 或 /resume 可能已切换绑定。
+          if (pendingIntake && !turnSessionId) turnSessionId = await this.conversations.getSessionId?.(key);
           await card.completeWithAnswer(reply || "（无内容）");
         },
         card,
@@ -228,6 +232,9 @@ export class FeishuMessageHandler {
       );
       if (pendingIntake) {
         await sendIntakeCardAfterDraft({
+          turnSessionId,
+          conversations: this.conversations,
+          key,
           transport,
           chatId: msg.chatId,
           messageId: msg.messageId,

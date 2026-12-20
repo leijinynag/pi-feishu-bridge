@@ -18,15 +18,18 @@ import { readPoolIntentForm } from "./nl-pool-intent.ts";
 import { buildCollectionIntakeCard, parseCollectionIntakeValue, parseDraftIntakeValue } from "./pool-cards.ts";
 import { createPlannedTask, poolRootOf } from "./requirement-pool.ts";
 import { applyCollectionAssignment } from "./collection-provision.ts";
-import { clearPoolDraft, readPoolDraft } from "./pool-draft.ts";
-import { activeCollections, readCollections } from "./collections.ts";
+import { consumePoolDraft, isDraftStale, readPoolDraft } from "./pool-draft.ts";
+import { bindDraftCard, currentDraftRoute, STALE_DRAFT, type DraftRuntime } from "./pool-draft-route.ts";
+import { activeCollections } from "./collections.ts";
+import { existsSync } from "node:fs";
 import type { FeishuTransport } from "./transport.ts";
 import type { FeishuCardAction } from "./types.ts";
 
 type CardInput = {
   action: FeishuCardAction;
   transport?: FeishuTransport;
-  /** 工作区根（单测注入用）；缺省按卡片 value.cwd → process.cwd() 的顺序取 */
+  conversations?: DraftRuntime;
+  /** 仅自然语言建单使用；草稿绝不从卡片参数取工作区。 */
   cwd?: string;
 };
 
@@ -54,175 +57,133 @@ export function withInferredSubmitOp(action: FeishuCardAction): FeishuCardAction
   return { ...action, value: { ...raw, op: inferred } };
 }
 
-/** 草稿入池卡片（/pool-add）：读草稿 → 建任务 → 删草稿 → 选了集就归集建群 */
-export async function handleDraftAddCard({ action, transport, cwd }: CardInput): Promise<void> {
-  if (!transport) {
-    debugLog("feishu.pool.draft_add_skipped", { reason: "no_transport" });
-    return;
-  }
-  const draftAction = parseDraftIntakeValue(action.value, action.formValue);
-  if (!draftAction) return;
-  // 卡片可能来自别的工作区；草稿就写在那边的 .pi/feishu 下，不能一律用 daemon 的 cwd
-  const draftCwd = cwd || (action.value as { cwd?: string } | undefined)?.cwd || process.cwd();
-  const draftRoot = poolRootOf(draftCwd);
-  if (!draftRoot) {
-    await transport.sendText(action.chatId, "当前工作区下没有 知识库/需求池，无法入池。");
-    return;
-  }
-  const draft = readPoolDraft(draftCwd);
-  if (!draft) {
-    await transport.sendText(action.chatId, "还没有需求草稿。先在会话里把需求聊成形，我存好草稿后再发 /pool-add。");
-    return;
-  }
-  // 任务集必选（2026-12-14）：没选集就不落库 —— 草稿保留，用户选好后重新点一次即可
-  if (!draftAction.collection) {
-    await transport.sendText(
-      action.chatId,
-      "入池前请先选一个任务集：任务集是建群与发版的归属，不能再留空。草稿已保留，重新点一次卡片选好集再提交。",
-    );
-    return;
-  }
-  // 入池不再让用户选池（池已退役）：沿用草稿里的池，缺省临时池
-  const draftPool = draft.pool === "版本池" ? "版本池" : "临时池";
-  const created = createPlannedTask(draftRoot, {
-    desc: draft.desc,
-    doc: draft.doc,
-    pool: draftPool,
-    // 集名先不写：归集交给下面的 applyCollectionAssignment（保证建群与归属两步都在）
-    collection: "",
-    requester: action.operatorOpenId,
-    requesterName: await resolveUserName(action.operatorOpenId ?? "", loadConfig()),
-    now: new Date(),
-  });
-  if (!created.ok || !created.id) {
-    await transport.sendText(action.chatId, `入池失败：${created.error ?? "未知原因"}`);
-    return;
-  }
-  // 落库成功立刻删草稿，避免下次 /pool-add 重复入池
-  clearPoolDraft(draftCwd);
-  const lines = [`已按草稿建任务：${created.id}（任务集：${draftAction.collection}）`];
-  // 任务集必选，到这里一定有集：写归属 + 建群（已有群则复用），阶段仍是规划中
-  const assigned = await applyCollectionAssignment({
-    transport,
-    cwd: draftCwd,
-    taskRef: created.id,
-    collection: draftAction.collection,
-    operatorOpenId: action.operatorOpenId,
-  });
-  lines.push(...assigned.lines);
-  await transport.sendText(action.chatId, lines.join("\n"));
-  debugLog("feishu.pool.draft_added", { pool: draftPool, collection: draftAction.collection });
+/** `/set` 与面板只在表单字段上不同，验证、领取、建单和建群必须执行同一套逻辑。 */
+export async function handleDraftAddCard(input: CardInput): Promise<void> {
+  const payload = parseDraftIntakeValue(input.action.value, input.action.formValue);
+  if (payload) await submitDraft(input, payload.collection);
 }
 
-/**
- * `/set`：把「草稿加入任务集」卡发出去（读草稿 → 找现成集 → 组卡）。
- *
- * 发卡逻辑放这里而不是 message-handler：那个文件已经 490+ 行（硬上限 500），
- * 而且这张卡的字段组装与同文件的提交回调搭在一起，改预填时只改一处。
- */
+export async function handleCollectionSetCard(input: CardInput): Promise<void> {
+  const payload = parseCollectionIntakeValue(input.action.value, input.action.formValue);
+  if (payload) await submitDraft(input, payload.collection, payload.desc);
+}
+
+async function submitDraft({ action, transport, conversations }: CardInput, collection: string, desc?: string) {
+  const { chatId, operatorOpenId } = action;
+  if (!transport || !chatId) {
+    debugLog("feishu.pool.draft_skipped", { reason: "missing_transport_or_chat" });
+    return;
+  }
+  const route = await currentDraftRoute(conversations, action, true);
+  if (!route?.draftId) {
+    await transport.sendText(chatId, STALE_DRAFT);
+    return;
+  }
+  if (desc === "") {
+    await transport.sendText(chatId, "任务名不能为空：在卡片里填一句说明再点「确认加入任务集」。");
+    return;
+  }
+  if (!collection) {
+    await transport.sendText(chatId, "请先选或填一个任务集（集名不存在会自动新建）。草稿已保留，可以重新提交。");
+    return;
+  }
+  const root = poolRootOf(route.cwd);
+  if (!root || !existsSync(root)) {
+    await transport.sendText(chatId, "当前工作区下没有 知识库/需求池，无法入池。");
+    return;
+  }
+  const requesterName = await resolveUserName(operatorOpenId, loadConfig());
+  // 通讯录查询会让出执行权，此后必须再次核对工作区和会话。领取到落库之间不做异步操作。
+  if ((await currentDraftRoute(conversations, action, true)) !== route) {
+    await transport.sendText(chatId, STALE_DRAFT);
+    return;
+  }
+  let created: ReturnType<typeof createPlannedTask> | undefined;
+  try {
+    consumePoolDraft(route.cwd, route.sessionId, route.draftId, (draft) => {
+      // 先校验并落下归属。任务集若已关闭，不能先建一个无归属任务再报错。
+      created = createPlannedTask(root, {
+        desc: desc ?? draft.desc,
+        doc: draft.doc,
+        pool: draft.pool === "版本池" ? "版本池" : "临时池",
+        collection,
+        requester: operatorOpenId,
+        requesterName,
+        now: new Date(),
+      });
+      return Boolean(created.ok && created.id);
+    });
+  } catch (error) {
+    debugLog("feishu.pool.draft_commit_failed", { messageId: action.messageId, error: String(error) });
+    await transport.sendText(chatId, `草稿入池失败：${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  if (!created?.ok || !created.id) {
+    await transport.sendText(chatId, created ? `入池失败：${created.error ?? "未知原因"}。草稿已保留。` : STALE_DRAFT);
+    return;
+  }
+  // 任务已落库即完成草稿消费；建群失败只允许对原任务补群，不得再次创建任务。
+  const lines = [desc === undefined ? `已按草稿建任务：${created.id}（任务集：${collection}）`
+    : `已把草稿加入任务集「${collection}」：${created.id}`];
+  try {
+    const assigned = await applyCollectionAssignment({
+      transport, cwd: route.cwd, taskRef: created.id, collection, operatorOpenId,
+    });
+    lines.push(...assigned.lines);
+  } catch (error) {
+    debugLog("feishu.pool.draft_group_failed", { id: created.id, error: String(error) });
+    lines.push("任务已保存，但建群失败。请在 /pool 中将原任务重新归入同一任务集补建群，不要重复建单。");
+  }
+  debugLog("feishu.pool.draft_added", { id: created.id, collection });
+  await transport.sendText(chatId, lines.join("\n"));
+}
+
+/** `/set` 只取当前会话，点卡时用飞书实际返回的消息 ID 找回这次确认的版本。 */
 export async function sendCollectionIntakeCard(input: {
   transport: FeishuTransport;
+  conversations: DraftRuntime;
+  key: string;
+  sessionId?: string;
+  draftId?: string;
   chatId: string;
   messageId: string;
   cwd: string;
-  /** 命令里带的集名（/set v1.3.6），优先于草稿里的集 */
   collectionHint?: string;
-  /** 群聊里点的卡片不拉全体成员（与提交回调同口径） */
   chatType?: string;
-  /** 话题上下文：为 true 时卡片回复原消息，落进话题详情而不是群主消息流 */
   topic?: boolean;
 }): Promise<void> {
-  const root = poolRootOf(input.cwd);
-  if (!root) {
-    await input.transport.replyText(input.messageId, "当前工作区下没有 知识库/需求池，无法建任务。");
+  const { transport, conversations, key, chatId, cwd } = input;
+  const root = poolRootOf(cwd);
+  if (!root || !existsSync(root)) {
+    await transport.replyText(input.messageId, "当前工作区下没有 知识库/需求池，无法建任务。");
     return;
   }
-  const draft = readPoolDraft(input.cwd);
+  const sessionId = await conversations.getSessionId?.(key);
+  if (!sessionId || (input.sessionId && sessionId !== input.sessionId) || conversations.getStatus(key).cwd !== cwd) {
+    await transport.replyText(input.messageId, STALE_DRAFT);
+    return;
+  }
+  const draft = readPoolDraft(cwd, sessionId);
+  if (input.draftId && draft?.draftId !== input.draftId) {
+    await transport.replyText(input.messageId, STALE_DRAFT);
+    return;
+  }
   if (!draft) {
-    // 没草稿时不要弹空表单：用户会以为机器人丢了内容，先告诉他怎么存草稿
-    await input.transport.replyText(
-      input.messageId,
-      "还没有需求草稿。先在会话里把需求聊成形，我存好草稿后再发 /set。",
-    );
+    await transport.replyText(input.messageId, "当前会话还没有需求草稿。先把需求聊成形，再发 /set。");
     return;
   }
-  // /set 卡的目标集只列活跃集：已关闭的集冻结了收人，选进去会被 applyCollectionAssignment 拒掉
-  const collections = activeCollections(root).map((item) => ({ name: item.name }));
   const card = buildCollectionIntakeCard(draft, {
-    collections,
-    ...(input.collectionHint ? { collectionHint: input.collectionHint } : {}),
-    cwd: input.cwd,
-    session: input.chatType === "group" ? "group" : "p2p",
+    collections: activeCollections(root).map(({ name }) => ({ name })),
+    collectionHint: input.collectionHint,
+    staleSince: isDraftStale(draft) ? draft.createdAt : undefined,
   });
-  // 话题群：回复原消息，飞书会把卡片归进该话题；私聊 / 普通群继续平铺（避免回复簇互相刷掉）
-  if (input.topic) {
-    await input.transport.replyCard(input.messageId, card);
+  const sentId = input.topic ? await transport.replyCard(input.messageId, card) : await transport.createCard(chatId, card);
+  if (!sentId) {
+    await transport.replyText(input.messageId, "未取得飞书卡片消息编号，草稿已保留，请重新发 /set。");
     return;
   }
-  await input.transport.createCard(input.chatId, card);
-}
-
-/**
- * `/set` 卡片：读草稿 → 建任务 → 删草稿 → 归集建群。
- *
- * 与草稿入池卡分开写的理由：这张卡的业务口径就是「一定归集」（集缺了不落库），
- * 合进 handleDraftAddCard 会把「归不归集」变成一个参数，两条分支反而更难读。
- */
-export async function handleCollectionSetCard({ action, transport, cwd }: CardInput): Promise<void> {
-  if (!transport) {
-    debugLog("feishu.pool.collection_set_skipped", { reason: "no_transport" });
-    return;
-  }
-  const payload = parseCollectionIntakeValue(action.value, action.formValue);
-  if (!payload) return;
-  if (!payload.desc) {
-    await transport.sendText(action.chatId, "任务名不能为空：在卡片里填一句说明再点「确认加入任务集」。");
-    return;
-  }
-  if (!payload.collection) {
-    await transport.sendText(action.chatId, "请先选或填一个任务集（集名不存在会自动新建），否则不知道该归到哪。");
-    return;
-  }
-  const cardValue = action.value as { cwd?: string; session?: string } | undefined;
-  const draftCwd = cwd || cardValue?.cwd || process.cwd();
-  const draftRoot = poolRootOf(draftCwd);
-  if (!draftRoot) {
-    await transport.sendText(action.chatId, "当前工作区下没有 知识库/需求池，无法建任务。");
-    return;
-  }
-  const draft = readPoolDraft(draftCwd);
-  // 草稿可能已被删/过期：任务名和正文还能用卡片里的，但正文只能缺失，得告诉用户
-  const pool = draft?.pool === "版本池" ? "版本池" : "临时池";
-  const created = createPlannedTask(draftRoot, {
-    desc: payload.desc,
-    doc: draft?.doc,
-    pool,
-    // 先建未归集，归集交给下面的 applyCollectionAssignment（保证建群与归属两步都在）
-    requester: action.operatorOpenId,
-    requesterName: await resolveUserName(action.operatorOpenId ?? "", loadConfig()),
-    now: new Date(),
-  });
-  if (!created.ok || !created.id) {
-    await transport.sendText(action.chatId, `建任务失败：${created.error ?? "未知原因"}`);
-    return;
-  }
-  // 落库成功立刻删草稿，避免下次 /set 把同一份草稿重复建任务
-  if (draft) clearPoolDraft(draftCwd);
-  const assigned = await applyCollectionAssignment({
-    transport,
-    cwd: draftCwd,
-    taskRef: created.id,
-    collection: payload.collection,
-    operatorOpenId: action.operatorOpenId,
-    // 2026-12-11 黄智样：「/set 建群要拉所有人并且设置一个管理员，和其他建群动作一样」
-    // 旧口径是群里点的卡片不拉全体（session=group 时 includeEveryone=false），导致群里只有操作人一个；
-    // 现在一律拉应用可见范围的全体成员，与版本集建群同口径。
-  });
-  const lines = [`已把草稿加入任务集「${payload.collection}」：${created.id}`];
-  if (!draft) lines.push("（草稿已过期或被删，正文未带上，只有卡片里的一句话说明）");
-  lines.push(...assigned.lines);
-  await transport.sendText(action.chatId, lines.join("\n"));
-  debugLog("feishu.pool.collection_set", { id: created.id, collection: payload.collection });
+  bindDraftCard(conversations, sentId, { key, chatId, cwd, sessionId, draftId: draft.draftId, op: "draft-set" });
+  debugLog("feishu.pool.intake.card_sent", { chatId, messageId: sentId });
 }
 
 /** 自然语言建任务卡片：建任务 → 选了集就归集建群 */

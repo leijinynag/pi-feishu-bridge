@@ -29,6 +29,7 @@ import {
 } from "./requirement-pool.ts";
 import { buildDraftIntakeCard, buildPoolPushCard, poolHelpText } from "./pool-cards.ts";
 import { isDraftStale, readPoolDraft } from "./pool-draft.ts";
+import { currentDraftRoute, STALE_DRAFT, type DraftRuntime } from "./pool-draft-route.ts";
 import {
   buildCollectionDeleteConfirmView,
   buildCollectionDetailView,
@@ -161,9 +162,11 @@ export async function handlePoolPanelAction(input: {
   cwd: string;
   /** 通讯录名录（阶段 @ 人表单的人员选择器候选项）：带 transport 的调用方预查后传入 */
   members?: PanelMember[];
+  conversations?: DraftRuntime;
 }): Promise<Record<string, unknown> | undefined> {
   const { action, panelAction } = input;
-  const root = poolRootOf(input.cwd);
+  const route = panelAction.op === "draft-open" ? await currentDraftRoute(input.conversations, action) : undefined;
+  const root = poolRootOf(route?.cwd ?? input.cwd);
   if (!root) {
     // 连需求池都找不到时没有卡片可刷，只能回一句文本（这种情况本来也不该出现）
     return undefined;
@@ -186,17 +189,21 @@ export async function handlePoolPanelAction(input: {
     });
   }
 
-  // 草稿入池：把这张卡换成草稿卡（用户在上面选池与任务集再确认）
+  // 重绘同一张面板时也需核对会话。一个消息只能确认首次展示的那版，防止旧表单串到新稿。
   if (panelAction.op === "draft-open") {
-    const draft = readPoolDraft(input.cwd);
-    if (!draft) {
+    if (!route) {
+      // 旧面板可能来自别的工作区，不要把 daemon 默认工作区的清单显示给它。
+      return { schema: "2.0", body: { elements: [{ tag: "markdown", content: STALE_DRAFT }] } };
+    }
+    const draft = readPoolDraft(route.cwd, route.sessionId);
+    if (!draft || (route.draftId && route.draftId !== draft.draftId)) {
       return renderPoolPanel(root, {
         page: "tasks",
         notice: {
           level: "info",
-          content: "还没有需求草稿。先在会话里把需求聊成形，我存好草稿后再点「草稿入池」。",
+          content: !draft ? "当前会话还没有草稿，请先聊清需求再发 /set。" : STALE_DRAFT,
         },
-        cwd: input.cwd,
+        cwd: route.cwd,
       });
     }
     // 草稿卡：任务集能下拉就不让手打（2026-12-03 用户要求「能下拉的都下拉」），
@@ -204,6 +211,8 @@ export async function handlePoolPanelAction(input: {
     const collections = readCollections(root)
       .filter((item) => item.state !== "已关闭")
       .map((item) => ({ name: item.name }));
+    route.draftId = draft.draftId;
+    route.op = "draft-add";
     return buildDraftIntakeCard(draft, isDraftStale(draft), draft.createdAt, { collections });
   }
 

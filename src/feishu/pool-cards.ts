@@ -198,7 +198,7 @@ export type DraftIntakeAction = { collection: string };
  * 为什么不直接入池：聊到一半的东西不该变成正式任务，得用户点头才落库。
  */
 export function buildDraftIntakeCard(
-  draft: { title: string; desc: string; doc?: string; pool?: string },
+  draft: { draftId: string; title: string; desc: string; doc?: string; pool?: string },
   stale: boolean,
   createdAt: string,
   /** options.collections：现成任务集，有就渲染成下拉（2026-12-03 用户要求「能下拉的都下拉」） */
@@ -258,8 +258,8 @@ export function buildDraftIntakeCard(
               form_action_type: "submit",
               // 2.0 卡片必须把回传值写进 behaviors：顶层 value 会被飞书整块丢弃，
               // 回调只剩 name，整次提交被静默丢弃（用户看到「点了没反应」，2026-12-11 实测）
-              value: { op: "draft-add" },
-              behaviors: [{ type: "callback", value: { op: "draft-add" } }],
+              value: { op: "draft-add", draftId: draft.draftId },
+              behaviors: [{ type: "callback", value: { op: "draft-add", draftId: draft.draftId } }],
             },
           ],
         },
@@ -293,16 +293,14 @@ export type CollectionIntakeAction = { desc: string; collection: string };
  * 用户最多改一处就能提交；池不再让选（2026-12-09 口径：池与版本并入任务集），沿用草稿里的池。
  */
 export function buildCollectionIntakeCard(
-  draft: { title: string; desc: string; doc?: string; collection?: string },
+  draft: { draftId: string; title: string; desc: string; doc?: string; collection?: string },
   ctx: {
     /** 已登记的任务集：有就下拉，省得手打错名又建出重复集 */
     collections?: Array<{ name: string }>;
     /** 命令里带的集名（`/set v1.3.6`），优先级高于草稿里的集 */
     collectionHint?: string;
-    /** 发卡时的工作区根：回调里拿不到会话 key，只能靠它找回 知识库/需求池 */
-    cwd: string;
-    /** 私聊拉全公司、群聊不拉（与自然语言登记卡同口径） */
-    session: "p2p" | "group";
+    /** 超过 24 小时的会话草稿需要再确认内容。 */
+    staleSince?: string;
   },
 ): Record<string, unknown> {
   const title = (draft.title || draft.desc || "").trim();
@@ -311,6 +309,7 @@ export function buildCollectionIntakeCard(
     const flat = draft.doc.replace(/\s+/g, " ");
     body.push("", `**正文：**${flat.slice(0, 200)}${flat.length > 200 ? "…" : ""}`);
   }
+  if (ctx.staleSince) body.push("", `> ⚠️ 这份草稿创建于 ${ctx.staleSince.slice(0, 10)}，可能已过时，请确认内容。`);
   body.push("", "选了任务集会直接建群，任务进「规划中」；下面是草稿里已有的值，改完点确认即可。");
 
   // 预填优先级：命令带的集名 > 草稿里的集名；超过 30 字截断（与建任务同口径）
@@ -360,7 +359,7 @@ export function buildCollectionIntakeCard(
               name: "set_desc",
               placeholder: { tag: "plain_text", content: "一句话说明要做什么（必填）" },
               max_length: 200,
-              default_value: draft.desc || title,
+              default_value: (draft.desc || title).slice(0, 200),
             },
             collectionField,
             {
@@ -371,8 +370,8 @@ export function buildCollectionIntakeCard(
               action_type: "form_submit",
               form_action_type: "submit",
               // 与草稿入池卡同一个坑：2.0 卡的回传值必须写在 behaviors 里，否则点击无反应
-              value: { op: "draft-set", cwd: ctx.cwd, session: ctx.session },
-              behaviors: [{ type: "callback", value: { op: "draft-set", cwd: ctx.cwd, session: ctx.session } }],
+              value: { op: "draft-set", draftId: draft.draftId },
+              behaviors: [{ type: "callback", value: { op: "draft-set", draftId: draft.draftId } }],
             },
           ],
         },

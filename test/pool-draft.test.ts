@@ -3,7 +3,7 @@
  *
  * 重点覆盖用户明确担心的两类问题：
  * 1. 草稿会不会变成垃圾 —— 落库即删、超 7 天自动清；
- * 2. 会不会重复入池 —— 草稿单文件、入池后同一份不会再被读到。
+ * 2. 会不会重复入池 —— 每个会话独立单文件、入池后同一份不会再被读到。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -28,7 +28,8 @@ import {
   parseDraftIntakeValue,
 } from "../src/feishu/pool-cards.ts";
 import { buildPoolIntentCard } from "../src/feishu/nl-pool-card.ts";
-import { withInferredSubmitOp } from "../src/feishu/pool-intent-actions.ts";
+import { handleDraftAddCard, withInferredSubmitOp } from "../src/feishu/pool-intent-actions.ts";
+import { draftFixture } from "./pool-draft-fixture.ts";
 
 /** 造一个只含 `知识库/需求池` 的工作区 */
 function makeWorkspace(): string {
@@ -42,20 +43,20 @@ function makeWorkspace(): string {
 test("TC-POOL-50 草稿写入与读回：单文件覆盖写、空描述拒绝", () => {
   const cwd = makeWorkspace();
   try {
-    const first = writePoolDraft(cwd, { desc: "第一版需求", doc: "## 背景\n原文" });
+    const first = writePoolDraft(cwd, { desc: "第一版需求", doc: "## 背景\n原文" }, "pi-a");
     if (!first.ok) throw new Error(first.error);
-    assert.match(readFileSync(poolDraftPath(cwd), "utf8"), /第一版需求/);
+    assert.match(readFileSync(poolDraftPath(cwd, "pi-a")!, "utf8"), /第一版需求/);
 
     // 再写一次：同一文件被覆盖，不会出现第二份草稿
-    const second = writePoolDraft(cwd, { desc: "第二版需求", pool: "版本池" });
+    const second = writePoolDraft(cwd, { desc: "第二版需求", pool: "版本池" }, "pi-a");
     if (!second.ok) throw new Error(second.error);
-    const draft = readPoolDraft(cwd);
+    const draft = readPoolDraft(cwd, "pi-a");
     assert.equal(draft?.desc, "第二版需求");
     assert.equal(draft?.pool, "版本池");
     assert.equal(draft?.doc, undefined);
 
     // 空描述直接拒绝，不写坏文件
-    const bad = writePoolDraft(cwd, { desc: "   " });
+    const bad = writePoolDraft(cwd, { desc: "   " }, "pi-a");
     assert.equal(bad.ok, false);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -66,28 +67,28 @@ test("TC-POOL-51 过时与过期：超 24h 标过时、超 7 天自动清", () =
   const cwd = makeWorkspace();
   try {
     const old = new Date(Date.now() - (DRAFT_STALE_HOURS + 1) * 3600 * 1000);
-    writePoolDraft(cwd, { desc: "旧草稿", createdAt: old.toISOString() });
-    const draft = readPoolDraft(cwd);
+    writePoolDraft(cwd, { desc: "旧草稿", createdAt: old.toISOString() }, "pi-a");
+    const draft = readPoolDraft(cwd, "pi-a");
     assert.ok(draft);
     assert.equal(isDraftStale(draft), true);
     // 只是过时，还没到 7 天：不该被删
     assert.equal(pruneExpiredDraft(cwd), false);
-    assert.ok(existsSync(poolDraftPath(cwd)));
+    assert.ok(existsSync(poolDraftPath(cwd, "pi-a")!));
 
     // 8 天前：自动清理
     const expired = new Date(Date.now() - 8 * 24 * 3600 * 1000);
-    writePoolDraft(cwd, { desc: "过期草稿", createdAt: expired.toISOString() });
+    writePoolDraft(cwd, { desc: "过期草稿", createdAt: expired.toISOString() }, "pi-a");
     assert.equal(pruneExpiredDraft(cwd), true);
-    assert.equal(existsSync(poolDraftPath(cwd)), false);
-    assert.equal(readPoolDraft(cwd), undefined);
+    assert.equal(existsSync(poolDraftPath(cwd, "pi-a")!), false);
+    assert.equal(readPoolDraft(cwd, "pi-a"), undefined);
 
     // 新草稿：不过时
-    writePoolDraft(cwd, { desc: "新草稿" });
-    const fresh = readPoolDraft(cwd);
+    writePoolDraft(cwd, { desc: "新草稿" }, "pi-a");
+    const fresh = readPoolDraft(cwd, "pi-a");
     assert.ok(fresh);
     assert.equal(isDraftStale(fresh), false);
-    clearPoolDraft(cwd);
-    assert.equal(readPoolDraft(cwd), undefined);
+    clearPoolDraft(cwd, "pi-a");
+    assert.equal(readPoolDraft(cwd, "pi-a"), undefined);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
@@ -96,17 +97,17 @@ test("TC-POOL-51 过时与过期：超 24h 标过时、超 7 天自动清", () =
 test("TC-POOL-52 坏 JSON 不抛异常：当作没有草稿，且不删文件（便于人工排查）", () => {
   const cwd = makeWorkspace();
   try {
-    const file = poolDraftPath(cwd);
+    const file = poolDraftPath(cwd, "pi-a")!;
     mkdirSync(join(cwd, ".pi", "feishu"), { recursive: true });
     writeFileSync(file, "{ 这不是 JSON", "utf8");
-    assert.equal(readPoolDraft(cwd), undefined);
+    assert.equal(readPoolDraft(cwd, "pi-a"), undefined);
     assert.ok(existsSync(file));
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
 });
 
-test("TC-POOL-53 /pool-add 解析：不带参数发卡片、带池名+任务集直接入池", () => {
+test("TC-POOL-53 /pool-add 解析：不带参数发卡片、带池名+任务集解析为兼容命令", () => {
   assert.deepEqual(parsePoolCommand("/pool-add"), { kind: "draft-card" });
   assert.deepEqual(parsePoolCommand("/pool-add 版本池"), { kind: "add", pool: "版本池", collection: "" });
   assert.deepEqual(parsePoolCommand("/pool-add 临时池 线上问题"), {
@@ -120,16 +121,26 @@ test("TC-POOL-53 /pool-add 解析：不带参数发卡片、带池名+任务集�
   assert.equal(parsePoolCommand("pool-add"), undefined);
 });
 
-test("TC-POOL-54 入池：建任务写正文、草稿随即删除、再发一次提示没有草稿", () => {
+test("TC-POOL-54 入池：建任务写正文、草稿随即删除、再发一次提示没有草稿", async () => {
   const cwd = makeWorkspace();
   try {
-    writePoolDraft(cwd, {
+    const draft = draftFixture(cwd, "draft-add", {
       desc: "任务池支持草稿入池",
       doc: "## 背景\n用户想聊完直接入池\n\n## 验收\n发 /pool-add 能落库",
       title: "草稿入池",
     });
-    const reply = runPoolCommand(cwd, { kind: "add", pool: "临时池", collection: "线上问题" }, "黄智样");
-    assert.match(reply, /已按草稿入任务池/);
+    const replies: string[] = [];
+    const transport = {
+      sendText: async (_id: string, text: string) => replies.push(text),
+      requestApi: async () => ({ code: 1, msg: "离线模拟建群失败" }),
+    };
+    const submit = () => handleDraftAddCard({
+      conversations: draft.conversations, transport: transport as never,
+      action: { ...draft.action, formValue: { collection: "线上问题" } },
+    });
+    assert.match(runPoolCommand(cwd, { kind: "add", pool: "临时池", collection: "" }, "黄智样"), /还没有需求草稿/);
+    await submit();
+    assert.match(replies[0], /已按草稿建任务/);
 
     // readPoolTasks 收的是「需求池根」，不是工作区根
     const poolRoot = join(cwd, "知识库", "需求池");
@@ -142,10 +153,10 @@ test("TC-POOL-54 入池：建任务写正文、草稿随即删除、再发一次
     assert.match(doc, /## 2、需求说明/);
     assert.match(doc, /发 \/pool-add 能落库/);
 
-    // 落库即删：同一份草稿不会被入池两次
-    assert.equal(readPoolDraft(cwd), undefined);
-    const again = runPoolCommand(cwd, { kind: "add", pool: "临时池", collection: "" }, "黄智样");
-    assert.match(again, /还没有需求草稿/);
+    // 同一张卡重放不会重复建任务，无会话的旧文本入口也不能认领当前草稿。
+    assert.equal(readPoolDraft(cwd, draft.sessionId), undefined);
+    await submit();
+    assert.match(replies.at(-1)!, /\/set/);
     assert.equal(readPoolTasks(poolRoot).length, 1);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -154,7 +165,7 @@ test("TC-POOL-54 入池：建任务写正文、草稿随即删除、再发一次
 
 test("TC-POOL-55 入池卡片：池下拉已删，只选任务集 + 确认按钮，回调只认任务集", () => {
   const card = buildDraftIntakeCard(
-    { title: "草稿入池", desc: "任务池支持草稿入池", doc: "背景说明", pool: "版本池" },
+    { draftId: "version-1", title: "草稿入池", desc: "任务池支持草稿入池", doc: "背景说明", pool: "版本池" },
     false,
     "2026-12-01T00:00:00.000Z",
   ) as any;
@@ -187,14 +198,14 @@ test("TC-POOL-55 入池卡片：池下拉已删，只选任务集 + 确认按钮
   assert.equal(parseDraftIntakeValue({ op: "push" }, {}), undefined);
 
   // 过时草稿要在卡片上给出提示，避免用户照着三天前的草稿落库
-  const staleCard = buildDraftIntakeCard({ title: "旧", desc: "旧草稿" }, true, "2026-11-20T00:00:00.000Z") as any;
+  const staleCard = buildDraftIntakeCard({ draftId: "version-1", title: "旧", desc: "旧草稿" }, true, "2026-11-20T00:00:00.000Z") as any;
   const staleMarkdown = staleCard.body.elements.find((e: any) => e.tag === "markdown").content as string;
   assert.match(staleMarkdown, /可能已过时/);
 });
 
 test("TC-POOL-117 有现成任务集时入池卡的任务集变下拉，旧「不归集」哨兵不再当集名写库", () => {
   // 2026-12-03 用户要求「能改成下拉的也下拉」：手打集名容易打错还容易建出重复集
-  const card = buildDraftIntakeCard({ title: "草稿", desc: "一句话" }, false, "2026-12-01T00:00:00.000Z", {
+  const card = buildDraftIntakeCard({ draftId: "version-1", title: "草稿", desc: "一句话" }, false, "2026-12-01T00:00:00.000Z", {
     collections: [{ name: "线上问题" }, { name: "性能优化" }],
   }) as any;
   const form = card.body.elements.find((e: any) => e.tag === "form");
@@ -219,8 +230,8 @@ test("TC-POOL-173 /set 解析：命令最短、集名可带；卡片把草稿的
 
   // 草稿里已有集：下拉直接选中它（initial_option 必须是 options 里的 value）
   const card = buildCollectionIntakeCard(
-    { title: "历史音效", desc: "关掉滑动音效", doc: "背景说明", collection: "v1.3.6" },
-    { collections: [{ name: "v1.3.6" }, { name: "线上问题" }], cwd: "/tmp/ws", session: "p2p" },
+    { draftId: "version-1", title: "历史音效", desc: "关掉滑动音效", doc: "背景说明", collection: "v1.3.6" },
+    { collections: [{ name: "v1.3.6" }, { name: "线上问题" }] },
   ) as any;
   const form = card.body.elements.find((e: any) => e.tag === "form");
   assert.equal(form.name, "set_form");
@@ -233,12 +244,13 @@ test("TC-POOL-173 /set 解析：命令最短、集名可带；卡片把草稿的
   assert.deepEqual(select.options.map((o: any) => o.value), ["v1.3.6", "线上问题"]);
   const button = form.elements.find((e: any) => e.name === "set_submit");
   assert.equal(button.value.op, "draft-set");
-  assert.equal(button.value.session, "p2p");
+  assert.equal(button.value.draftId, "version-1");
+  assert.equal(button.value.cwd, undefined);
 
   // 命令带的集名优先于草稿；没登记过也要作为选项出现并标「新建」
   const hintCard = buildCollectionIntakeCard(
-    { title: "草稿", desc: "一句话", collection: "旧集" },
-    { collections: [{ name: "线上问题" }], collectionHint: "新集", cwd: "/tmp/ws", session: "group" },
+    { draftId: "version-1", title: "草稿", desc: "一句话", collection: "旧集" },
+    { collections: [{ name: "线上问题" }], collectionHint: "新集" },
   ) as any;
   const hintSelect = hintCard.body.elements
     .find((e: any) => e.tag === "form")
@@ -247,10 +259,8 @@ test("TC-POOL-173 /set 解析：命令最短、集名可带；卡片把草稿的
   assert.match(hintSelect.options[0].text.content, /新建任务集/);
 
   // 一个集都没有：退回输入框（可顺手新建），不再是下拉
-  const emptyCard = buildCollectionIntakeCard({ title: "草稿", desc: "一句话" }, {
+  const emptyCard = buildCollectionIntakeCard({ draftId: "version-1", title: "草稿", desc: "一句话" }, {
     collections: [],
-    cwd: "/tmp/ws",
-    session: "p2p",
   }) as any;
   const emptyInput = emptyCard.body.elements
     .find((e: any) => e.tag === "form")
@@ -275,18 +285,18 @@ test("TC-POOL-196 表单提交按钮把回传值写进 behaviors，顶层 value 
   // 2026-12-11 黄智样点 `/set` 卡的「确认加入任务集」没反应：飞书回调 name=set_submit、有 form_value，
   // 但 value 整个为空（2.0 卡片顶层 value 会被丢弃），分派认不出 op 就静默丢掉了整次提交。
   // 两道防线一起断言：①按钮 behaviors 带 op；②万一 behaviors 也丢，handler 能按 name 反推。
-  const draft = buildDraftIntakeCard({ title: "草稿", desc: "一句话" }, false, "2026-12-01T00:00:00.000Z") as any;
+  const draft = buildDraftIntakeCard({ draftId: "version-1", title: "草稿", desc: "一句话" }, false, "2026-12-01T00:00:00.000Z") as any;
   const draftButton = draft.body.elements.find((e: any) => e.tag === "form").elements.find((e: any) => e.tag === "button");
   assert.equal(draftButton.name, "draft_submit");
-  assert.deepEqual(draftButton.behaviors, [{ type: "callback", value: { op: "draft-add" } }]);
+  assert.deepEqual(draftButton.behaviors, [{ type: "callback", value: { op: "draft-add", draftId: "version-1" } }]);
 
   const setCard = buildCollectionIntakeCard(
-    { title: "草稿", desc: "一句话", collection: "v1.3.6" },
-    { collections: [{ name: "v1.3.6" }], cwd: "/tmp/ws", session: "p2p" },
+    { draftId: "version-2", title: "草稿", desc: "一句话", collection: "v1.3.6" },
+    { collections: [{ name: "v1.3.6" }] },
   ) as any;
   const setButton = setCard.body.elements.find((e: any) => e.tag === "form").elements.find((e: any) => e.name === "set_submit");
   assert.deepEqual(setButton.behaviors, [
-    { type: "callback", value: { op: "draft-set", cwd: "/tmp/ws", session: "p2p" } },
+    { type: "callback", value: { op: "draft-set", draftId: "version-2" } },
   ]);
 
   const nlCard = buildPoolIntentCard(

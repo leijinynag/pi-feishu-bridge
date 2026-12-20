@@ -1,132 +1,187 @@
-/**
- * 需求草稿：agent 在会话里把聊出来的需求先存成一份草稿，用户发 `/pool-add` 才真正入池。
- *
- * 为什么这么设计（2026-12-01 用户选定方案 A）：
- * - 一边聊一边写池子会把「还在讨论的东西」变成正式任务，之后只能搬目录；
- * - 需求正文通常上千字，塞进一条飞书命令必然被截断，所以必须走「中间文件 → 命令读取」。
- *
- * 防垃圾（用户明确担心「草稿一直存在没人清」）：
- * 1. 单文件覆盖写 —— 任何时刻最多一份草稿，不会堆积多个文件；
- * 2. 入池成功立即删除；
- * 3. 超过 24 小时的草稿在入池卡片上标「可能已过时」；
- * 4. 超过 7 天的草稿由 5 分钟轮询顺手删除，并写 debugLog 留痕。
- */
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+/** 聊天中的需求先保存为 Pi 会话草稿，确认入池后才建立正式任务。 */
+import { createHash, randomUUID } from "node:crypto";
+import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { writeFileAtomic } from "./atomic.ts";
 import { debugLog } from "./debug.ts";
 
-/** 相对工作区的草稿路径（`.pi/feishu` 已在 .gitignore，永不进仓库） */
-export const POOL_DRAFT_RELATIVE = join(".pi", "feishu", "pool-draft.json");
-
-/** 超过这个时长就认为草稿可能过时（提示用户再看一眼） */
 export const DRAFT_STALE_HOURS = 24;
-/** 超过这个时长直接删掉，避免长期躺着误导人 */
 export const DRAFT_EXPIRE_DAYS = 7;
+const EXPIRE_MS = DRAFT_EXPIRE_DAYS * 24 * 3600 * 1000;
 
 export type PoolDraft = {
-  /** 任务名（入池时做标题，超长会截断） */
+  sessionId: string;
+  draftId: string;
   title: string;
-  /** 一句话描述（进 manifest 的 name 与 01-需求.md 的「需求原文」） */
   desc: string;
-  /** 完整需求正文（背景/要做的事/验收标准等，可选） */
   doc?: string;
-  /** agent 建议的池子；用户可在卡片里改 */
   pool?: string;
-  /** agent 建议的任务集；可空 */
   collection?: string;
-  /** 写入时间（ISO），用于判断过时与过期 */
   createdAt: string;
 };
 
-export function poolDraftPath(cwd: string): string {
-  return join(cwd, POOL_DRAFT_RELATIVE);
+/** 与知识库扩展 kb_pool_draft 共用磁盘协议。大小写不同的会话不能落到同一个文件。 */
+export function poolDraftPath(cwd: string, sessionId: string): string | undefined {
+  if (typeof sessionId !== "string" || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(sessionId)) return;
+  const key = createHash("sha256").update(sessionId).digest("hex");
+  return join(cwd, ".pi", "feishu", `pool-draft.${key}.json`);
 }
 
-export function readPoolDraft(cwd: string): PoolDraft | undefined {
-  const file = poolDraftPath(cwd);
-  if (!existsSync(file)) return undefined;
+function loadDraft(file: string): PoolDraft | undefined {
   try {
+    if (!lstatSync(file).isFile()) return;
     const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<PoolDraft>;
+    if (!raw?.sessionId || typeof raw.draftId !== "string" || !/^[a-f0-9-]{36}$/.test(raw.draftId) ||
+        typeof raw.createdAt !== "string" || !Number.isFinite(Date.parse(raw.createdAt))) return;
     const title = typeof raw.title === "string" ? raw.title.trim() : "";
     const desc = typeof raw.desc === "string" ? raw.desc.trim() : "";
-    if (!title && !desc) return undefined;
+    if (!title && !desc) return;
     return {
+      sessionId: raw.sessionId,
+      draftId: raw.draftId,
       title: title || desc.slice(0, 20),
       desc: desc || title,
       doc: typeof raw.doc === "string" && raw.doc.trim() ? raw.doc : undefined,
       pool: typeof raw.pool === "string" ? raw.pool : undefined,
       collection: typeof raw.collection === "string" ? raw.collection : undefined,
-      createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date(0).toISOString(),
+      createdAt: raw.createdAt,
     };
-  } catch (err) {
-    // 坏 JSON 不阻断入池流程，但必须留痕，否则「草稿没了」无从查证
-    debugLog("feishu.pool_draft.broken", {
-      file,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      debugLog("feishu.pool_draft.broken", { file, code: (error as NodeJS.ErrnoException).code ?? "invalid_json" });
+    }
+    return;
   }
+}
+
+/** 不猜测旧全局文件的归属；过期立即失效，不依赖清扫任务执行的时间。 */
+export function readPoolDraft(cwd: string, sessionId?: string): PoolDraft | undefined {
+  const file = sessionId && poolDraftPath(cwd, sessionId);
+  if (!file) return;
+  const draft = loadDraft(file);
+  if (!draft || draft.sessionId !== sessionId || Date.now() - Date.parse(draft.createdAt) > EXPIRE_MS) return;
+  return draft;
 }
 
 export type PoolDraftWriteResult = { ok: true } | { ok: false; error: string };
 
-/**
- * 覆盖写草稿。返回结果而不是抛异常：写入点都在命令处理链路上，
- * 抛出去只会变成「飞书里没反应」，不如把失败原因原文回给用户。
- */
 export function writePoolDraft(
   cwd: string,
-  draft: Omit<PoolDraft, "createdAt"> & { createdAt?: string },
+  draft: Partial<Omit<PoolDraft, "sessionId" | "draftId">> & { desc: string },
+  sessionId: string,
 ): PoolDraftWriteResult {
+  const file = poolDraftPath(cwd, sessionId);
+  if (!file) return { ok: false, error: "未识别当前 Pi 会话，不能保存草稿。" };
   const desc = (draft.desc ?? "").trim();
-  // 空描述写进去只会得到一份没法入池的垃圾草稿，直接拒绝
   if (!desc) return { ok: false, error: "desc 不能为空：先写一句话说清这个需求要做什么。" };
   const payload: PoolDraft = {
     ...draft,
+    sessionId,
+    draftId: randomUUID(),
     desc,
     title: (draft.title ?? "").trim() || desc.slice(0, 20),
     createdAt: draft.createdAt ?? new Date().toISOString(),
   };
-  const file = poolDraftPath(cwd);
+  const tmp = `${file}.${payload.draftId}.tmp`;
   try {
-    // 全新工作区里 `.pi/feishu` 可能还不存在（daemon 也没落过任何文件），先建目录再原子写
     mkdirSync(dirname(file), { recursive: true });
-    writeFileAtomic(file, `${JSON.stringify(payload, null, 2)}\n`);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    debugLog("feishu.pool_draft.write_failed", { file, error: message });
-    return { ok: false, error: `写草稿失败：${message}` };
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(tmp, file);
+    return { ok: true };
+  } catch (error) {
+    removeTemporary(tmp);
+    debugLog("feishu.pool_draft.write_failed", { file, error: String(error) });
+    return { ok: false, error: `写草稿失败：${String(error)}` };
   }
-  debugLog("feishu.pool_draft.written", { title: payload.title, hasDoc: Boolean(payload.doc) });
-  return { ok: true };
 }
 
-export function clearPoolDraft(cwd: string): void {
-  const file = poolDraftPath(cwd);
-  if (!existsSync(file)) return;
-  rmSync(file, { force: true });
-  debugLog("feishu.pool_draft.cleared", { file });
+function removeTemporary(file: string): void {
+  try {
+    rmSync(file, { force: true });
+  } catch (error) {
+    debugLog("feishu.pool_draft.cleanup_failed", { file, error: String(error) });
+  }
 }
 
-/** 草稿是否已经放太久（入池卡片上标「可能已过时」） */
+/**
+ * 先原子取走这一版，重读版本后同步落库。并发点击只能有一个取到；落库期间另存的新稿不受影响。
+ * 未落库时用不覆盖目标的硬链接归还，不能用 rename 覆盖别的进程刚写的新版本。
+ */
+function claimDraft(file: string, expected: PoolDraft, commit: (draft: PoolDraft) => boolean): boolean {
+  const reserved = `${file}.${randomUUID()}.claim`;
+  try {
+    renameSync(file, reserved);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  let committed = false;
+  try {
+    const current = loadDraft(reserved);
+    if (current?.draftId === expected.draftId && current.sessionId === expected.sessionId) {
+      committed = commit(current);
+    }
+    return committed;
+  } finally {
+    if (!committed) {
+      try {
+        linkSync(reserved, file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          debugLog("feishu.pool_draft.restore_failed", { reserved, error: String(error) });
+          throw new Error("原草稿回填失败，已保留领取文件，请先核对日志。");
+        }
+      }
+    }
+    removeTemporary(reserved);
+  }
+}
+
+export function consumePoolDraft(
+  cwd: string, sessionId: string, draftId: string, commit: (draft: PoolDraft) => boolean,
+): boolean {
+  const draft = readPoolDraft(cwd, sessionId);
+  if (!draft || draft.draftId !== draftId) return false;
+  return claimDraft(poolDraftPath(cwd, sessionId)!, draft, commit);
+}
+
+export function clearPoolDraft(cwd: string, sessionId?: string): void {
+  const draft = readPoolDraft(cwd, sessionId);
+  if (draft) consumePoolDraft(cwd, draft.sessionId, draft.draftId, () => true);
+}
+
 export function isDraftStale(draft: PoolDraft, now: Date = new Date()): boolean {
   const created = Date.parse(draft.createdAt);
-  if (!Number.isFinite(created)) return true;
-  return now.getTime() - created > DRAFT_STALE_HOURS * 3600 * 1000;
+  return !Number.isFinite(created) || now.getTime() - created > DRAFT_STALE_HOURS * 3600 * 1000;
 }
 
-/** 清理过期草稿；返回 true 表示这次真的删了（供轮询写日志用） */
+/** 只清理本协议可核实归属的过期文件，跳过坏文件、无主旧稿和正在处理的临时文件。 */
 export function pruneExpiredDraft(cwd: string, now: Date = new Date()): boolean {
-  const draft = readPoolDraft(cwd);
-  if (!draft) return false;
-  const created = Date.parse(draft.createdAt);
-  if (Number.isFinite(created) && now.getTime() - created > DRAFT_EXPIRE_DAYS * 24 * 3600 * 1000) {
-    clearPoolDraft(cwd);
-    debugLog("feishu.pool_draft.expired", { title: draft.title, createdAt: draft.createdAt });
-    return true;
+  const dir = join(cwd, ".pi", "feishu");
+  let removed = false;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      debugLog("feishu.pool_draft.scan_failed", { error: String(error) });
+    }
+    return false;
   }
-  return false;
+  for (const name of names) {
+    if (!/^pool-draft\.[a-f0-9]{64}\.json$/.test(name)) continue;
+    const file = join(dir, name);
+    const draft = loadDraft(file);
+    if (!draft || file !== poolDraftPath(cwd, draft.sessionId) || now.getTime() - Date.parse(draft.createdAt) <= EXPIRE_MS) continue;
+    try {
+      if (claimDraft(file, draft, () => true)) {
+        removed = true;
+        debugLog("feishu.pool_draft.expired", { file, createdAt: draft.createdAt });
+      }
+    } catch (error) {
+      debugLog("feishu.pool_draft.prune_failed", { file, error: String(error) });
+    }
+  }
+  return removed;
 }
 
 /** 入池卡片上展示的草稿摘要（不带正文，正文太长会撑爆卡片） */

@@ -1,5 +1,5 @@
 /** 会话管理命令：复用宿主的会话缓存与每条会话对应的串行队列。 */
-import { existsSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync } from "node:fs";
 import { basename } from "node:path";
 import { SessionManager, type AgentSession, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import { STATE_PATH, writeJson } from "../../feishu/config.ts";
@@ -21,6 +21,32 @@ export abstract class PiSessionCommands extends PiSessionHost {
       hasActiveRun: Boolean(active),
       activeStopped: Boolean(active?.stopped),
     };
+  }
+
+  /** 只读当前绑定，不能为了查看草稿调用 getSession()（会在 /new 后创建空会话）。 */
+  async getSessionId(key: string): Promise<string | undefined> {
+    try {
+      const cached = this.sessions.get(key);
+      if (cached) {
+        const session = await cached;
+        return this.sessions.get(key) === cached ? session.sessionId : undefined;
+      }
+      const file = this.state.sessions[key];
+      if (!file || !existsSync(file)) return;
+      // 重启后仅查 JSONL 文件头。不解析后续对话，更不能让 SDK 修复或重写损坏的文件。
+      const fd = openSync(file, "r");
+      try {
+        const buffer = Buffer.alloc(64 * 1024);
+        const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+        const header = JSON.parse(buffer.toString("utf8", 0, bytes).split("\n", 1)[0]);
+        return header?.type === "session" && typeof header.id === "string" ? header.id : undefined;
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      debugLog("feishu.pi.session_header_failed", { key, reason: error instanceof Error ? error.name : "unknown" });
+      return;
+    }
   }
 
   async getActualModel(key: string) {

@@ -3,7 +3,7 @@
  * 「修改任务集的流程，加任务集时，任务集不是版本号，假如没有群也要建群」）。
  *
  * 与版本集建群（`provision-groups.ts`）的四点区别：
- * - 群名不带版本前缀，用「任务集名-需求ID」（`buildCollectionGroupName`）；
+ * - 群名用「需求名-编号-任务集名」，集名不额外补 v（`buildCollectionGroupName`）；
  * - 不推进阶段：任务留在原阶段（规划中也好、测试中也好），所以头像按**任务当前阶段**挂，
  *   规划中在 `GROUP_STAGES` 之外、没有头像图，留空等推进后由 5 分钟同步补上；
  * - 群公告是「已加入任务集」，不是「已排进版本」；
@@ -59,7 +59,7 @@ export async function ensureCollectionGroup(input: {
   if (!root) return { created: false };
   const brief = findNeedBrief(root, input.id);
   if (!brief) return { created: false };
-  // 已有群：交给版本推进/换版本路径去改名补人，这里不重复建群
+  // 已有群保留原名，不重复建群。
   if (brief.groupChatId) return { created: false };
 
   const collection = input.collection.trim();

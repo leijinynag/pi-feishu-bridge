@@ -1,7 +1,7 @@
 /**
  * 撤销收尾与「复用旧群」的用例（不联网：transport 是假的）。
  * 覆盖 2026-12-01 复盘出的两个真问题：
- * 1. 撤销后重新推进会再建一个群 → 改为复用原群（改名 + 补人 + 重发公告）；
+ * 1. 撤销后重新推进会再建一个群 → 复用原群，保留群名、补人、重发公告；
  * 2. 撤销后群头像停在旧阶段、群里没人知道 → 撤销时把头像改回「分析中」并在群里 @所有人 说明。
  */
 import test from "node:test";
@@ -74,7 +74,10 @@ test("TC-POOL-85 建新群后把拉群操作人设为群管理员", async () => 
     includeEveryone: false,
   });
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /已建群/);
+  const created = calls.filter((c) => c.url === "/open-apis/im/v1/chats" && c.method === "POST");
+  assert.equal(created.length, 1);
+  assert.equal((created[0].data as { name: string }).name, "演示需求-R-20261201-demo-v1.5.0");
+  assert.ok(lines[0].includes("已建群「演示需求-R-20261201-demo-v1.5.0」"));
   const manager = calls.find(
     (c) => c.url === "/open-apis/im/v1/chats/oc_brand_new/managers/add_managers" && c.method === "POST",
   );
@@ -154,7 +157,7 @@ test("TC-POOL-83 撤销通知文案包含需求名、阶段与保留群说明", 
   assert.match(text, /群保留/);
 });
 
-test("TC-POOL-84 已有群的任务重新推进：复用原群改名补人，不再新建群", async () => {
+test("TC-POOL-84 已有群的任务重新推进：复用原群补人，不改群名、不建第二个群", async () => {
   const root = makeWorkspace({ ...baseManifest, stage: "分析中", avatar_stage: "" });
   const calls: Call[] = [];
   const lines = await provisionGroupsFor(makeTransport(calls), root, ["R-20261201-demo"], "1.5.0", [], {
@@ -164,9 +167,8 @@ test("TC-POOL-84 已有群的任务重新推进：复用原群改名补人，不
   assert.equal(lines.length, 1);
   assert.match(lines[0], /已复用原群/);
   assert.equal(calls.filter((c) => c.url === "/open-apis/im/v1/chats").length, 0, "不应再建群");
-  const renamed = calls.find((c) => c.url.endsWith("/im/v1/chats/oc_existing") && c.method === "PUT");
-  assert.ok(renamed, "应给原群改名");
-  assert.match(JSON.stringify(renamed?.data), /演示需求/);
+  assert.ok(!calls.some((c) => c.method === "PUT" && (c.data as { name?: string })?.name), "复用不应改群名");
+  assert.ok(!lines[0].includes("已复用原群「"), "不应把推算的新群名当作原群名回显");
   const added = calls.find((c) => c.url.endsWith("/im/v1/chats/oc_existing/members") && c.method === "POST");
   assert.ok(added, "应给原群补人");
 

@@ -20,7 +20,6 @@ import {
   buildAnnouncementText,
   buildGroupName,
   createRequirementGroup,
-  renameGroup,
   resolveVisibleMembers,
   sendGroupAnnouncement,
   setGroupManagers,
@@ -41,7 +40,6 @@ export async function provisionGroupsFor(
   for (const id of ids) {
     const brief = findNeedBrief(root, id);
     if (!brief) continue;
-    const groupName = buildGroupName(version, { id: brief.id, name: brief.name });
     // 群成员 = 能用 KK 的全部员工 + 推送人 + 阶段责任人 + 需求提出人
     // （只建不加人的群等于白建，用户根本看不到）
     const owners = readOwners(brief.dir);
@@ -54,11 +52,9 @@ export async function provisionGroupsFor(
     // 自动建群没有操作人时退化成需求提出人，都没有就不设（不让随机员工当管理员）。
     const managerOpenId = memberOpenIds.find((id) => Boolean(id)) || brief.requester || "";
 
-    // 已经有群（撤销后重新推进会走到这里）→ 复用原群，别再建一个：
-    // 否则旧群成孤儿、消息分流，同一需求两个群谁也说不清哪个是准的。
+    // 撤销后重新推进只复用原群，不按新命名规则覆盖历史群名或人工改名。
     if (brief.groupChatId) {
       const chatId = brief.groupChatId;
-      const renamed = await renameGroup(transport, chatId, groupName);
       const added = await addGroupMembers(transport, chatId, members);
       const managed = await setGroupManagers(transport, chatId, [managerOpenId]);
       if (await applyGroupStageAvatar(transport, chatId, "分析中", avatarCachePath(process.cwd()))) {
@@ -70,16 +66,16 @@ export async function provisionGroupsFor(
         buildAnnouncementText({ id: brief.id, name: brief.name, desc: brief.desc.slice(0, 1200) }),
       );
       if (resent.ok) setNeedAnnouncedStage(brief.dir, "分析中");
-      const notes = [`已复用原群「${groupName}」并 @所有人（需求 ${id}，版本 ${version}）`];
-      if (!renamed.ok) notes.push(renamed.error ?? "群改名失败");
+      const notes = [`已复用原群${resent.ok ? "并 @所有人" : ""}（需求 ${id}，版本 ${version}）`];
       if (!added.ok) notes.push(added.error ?? "群补人失败");
       if (!managed.ok) notes.push(managed.error ?? "设置群管理员失败");
       if (!resent.ok) notes.push(`群内消息发送失败：${resent.error}`);
       lines.push(notes.join("；"));
-      debugLog("feishu.pool.group_reused", { id, chatId, renamed: renamed.ok, noticeOk: resent.ok });
+      debugLog("feishu.pool.group_reused", { id, chatId, noticeOk: resent.ok });
       continue;
     }
 
+    const groupName = buildGroupName(version, brief);
     const created = await createRequirementGroup(transport, { name: groupName, memberOpenIds: members });
     if (!created.ok) {
       // 把失败原因写进 manifest，事后不用翻日志也能查（键 group_error）

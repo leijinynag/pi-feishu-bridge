@@ -75,7 +75,7 @@ test.after(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
-test("TC-POOL-161 规划中任务入非版本集：建群一次、群名「集名-需求ID」、群号写回", async () => {
+test("TC-POOL-161 规划中任务入非版本集：需求名在前、集名在后，建群一次并写回群号", async () => {
   const { root, pool } = makeWorkspace();
   const dir = addTask(pool, "规划中", {
     id: "R-20261206-g1",
@@ -96,13 +96,13 @@ test("TC-POOL-161 规划中任务入非版本集：建群一次、群名「集�
   assert.equal(result.ok, true, result.lines.join("\n"));
   const creates = chatCreates(calls);
   assert.equal(creates.length, 1, `普通集也要建群且只建一次：${JSON.stringify(calls)}`);
-  assert.equal((creates[0].data as { name?: string }).name, "线上问题-R-20261206-g1-丙");
+  assert.equal((creates[0].data as { name?: string }).name, "丙-R-20261206-g1-线上问题");
   const manifest = readManifest(dir);
   assert.equal(manifest.collection, "线上问题");
   assert.equal(manifest.group_chat_id, "oc_collection_group");
   // 规划中没有头像资源：不许写 avatar_stage，推进后由定时同步补
   assert.equal(manifest.avatar_stage, undefined);
-  assert.ok(result.lines.some((line) => line.includes("已建群「线上问题-R-20261206-g1-丙」")), result.lines.join("|"));
+  assert.ok(result.lines.some((line) => line.includes("已建群「丙-R-20261206-g1-线上问题」")), result.lines.join("|"));
 });
 
 test("TC-POOL-162 已有群再入非版本集：不重复建群、不写新群号", async () => {
@@ -127,6 +127,7 @@ test("TC-POOL-162 已有群再入非版本集：不重复建群、不写新群�
   assert.equal(result.ok, true, result.lines.join("\n"));
   assert.equal(chatCreates(calls).length, 0, `已有群不该再建：${JSON.stringify(calls)}`);
   assert.equal(readManifest(dir).group_chat_id, "oc_old_group");
+  assert.ok(!calls.some((c) => c.method === "PUT" && (c.data as { name?: string })?.name), "已有群不改名");
   assert.ok(!result.lines.some((line) => line.includes("已建群")), result.lines.join("|"));
 });
 
@@ -155,7 +156,7 @@ test("TC-POOL-163 从版本集移出到普通集且原本无群：补建群、�
   assert.equal(manifest.group_chat_id, "oc_collection_group");
   const creates = chatCreates(calls);
   assert.equal(creates.length, 1, `移出后无群要补建：${JSON.stringify(calls)}`);
-  assert.equal((creates[0].data as { name?: string }).name, "线上问题-R-20261206-g3-戊");
+  assert.equal((creates[0].data as { name?: string }).name, "戊-R-20261206-g3-线上问题");
   // 已推进任务要立刻挂当前阶段头像，不能等 5 分钟同步
   assert.equal(manifest.avatar_stage, "分析中");
 });
@@ -186,9 +187,15 @@ test("TC-POOL-164 草稿入池到非版本集：建群、群名带集名、不�
   assert.equal(creates.length, 1, `草稿入普通集也要建群：${JSON.stringify(calls)}`);
   const groupName = (creates[0].data as { name?: string }).name ?? "";
   // 需求 ID 带建单当天日期，不能写死具体日期（跨天后这条会假红）
-  assert.ok(/^线上问题-R-\d{8}-/.test(groupName), `群名应带集名：${groupName}`);
-  assert.ok(!groupName.startsWith("v线上问题"), `普通集名不该被加 v 前缀：${groupName}`);
-  // 纯函数口径：集名再长也截到 60 字，需求 ID 保得住
+  assert.match(groupName, /^草稿任务的一句说明-R-\d{8}-线上问题$/);
+  assert.ok(sent.some((text) => text.includes(`已建群「${groupName}」`)));
+});
+
+test("任务集建群：同日同名保留序号，普通集原样后置，长集名不挤掉需求名与编号", () => {
+  const need = { id: "R-20261206-水果机-优化-2", name: "水果机-优化" };
+  assert.equal(buildCollectionGroupName(" 线上问题 ", need), "水果机-优化-R-20261206-2-线上问题");
+  assert.equal(buildCollectionGroupName("1.3.6", need), "水果机-优化-R-20261206-2-1.3.6");
   const long = buildCollectionGroupName("很长的任务集名字".repeat(8), { id: "R-20261206-x", name: "名" });
   assert.equal(long.length, 60);
+  assert.ok(long.startsWith("名-R-20261206-x-很长"));
 });

@@ -4,12 +4,12 @@
  * 两条硬约束（实测/官方口径）：
  * - 建群与拉人都要权限：`im:chat:create` 已有，`im:chat.members:write_only` 未授权，
  *   所以带 memberOpenIds 时可能整体失败，失败要如实回给用户，不许静默；
- * - 群名取「版本号-需求ID」（需求ID 自带日期段与名称），如 `v1.3.6-R-20261201-后台点击事件优化`。
+ * - 新群名按「需求名-编号-任务集」排列，如 `水果机优化-R-20261206-v1.3.6`。
  */
 import type { FeishuTransport } from "./transport.ts";
 import { debugLog } from "./debug.ts";
 
-/** 群名长度上限（飞书群名 60 字，超长截名称尾巴，版本号与需求 ID 必须保得住） */
+/** 飞书群名上限；需求群和发版审查群共用。 */
 export const MAX_GROUP_NAME = 60;
 
 /** 版本号统一带 v 前缀：1.3.6 / v1.3.6 / 2026.11 都建成 `v…`，避免同一个版本在群名上一半带 v 一半不带 */
@@ -19,16 +19,9 @@ export function versionPrefix(version: string): string {
   return /^v/i.test(v) ? v : `v${v}`;
 }
 
-/**
- * 群名 = `版本号-需求ID`（如 `v1.3.6-R-20261201-后台点击事件优化`）。
- * 需求ID 一般已含名称，不含时把名称补在后面，保证群里一眼看懂；
- * 没有版本号时退化成只有需求ID —— 不能因为没版本就不建群。
- */
+/** 只有推进版本时补 v，普通任务集名始终按原文展示。 */
 export function buildGroupName(version: string, need: { id: string; name: string }): string {
-  const prefix = versionPrefix(version);
-  const tail = need.name && !need.id.includes(need.name) ? `${need.id}-${need.name}` : need.id;
-  const name = prefix ? `${prefix}-${tail}` : tail;
-  return name.length > MAX_GROUP_NAME ? name.slice(0, MAX_GROUP_NAME) : name;
+  return buildCollectionGroupName(versionPrefix(version), need);
 }
 
 /** 群内首条消息：@所有人 + 背景/要做的事 */
@@ -45,17 +38,36 @@ export function buildAnnouncementText(need: { id: string; name: string; desc?: s
   ].join("\n");
 }
 
-/**
- * 非版本号任务集的群名 = `任务集名-需求ID`（2026-12-06 用户口径）。
- *
- * 为什么不复用 `buildGroupName`：那边对任何非 `v` 开头的名字都会强加 `v` 前缀（版本口径），
- * 拿集名进去会造出「v水果机优化-R-xxx」这种怪名字；集名是业务词，不该有版本前缀。
- */
+/** 按原来的 UTF-16 长度口径截断，避免切开表情的代理对。 */
+function clipGroupPart(text: string, limit: number): string {
+  return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+}
+
+/** 新建和补建需求群共用。只重排显示，不改变需求 ID 或公告。 */
 export function buildCollectionGroupName(collection: string, need: { id: string; name: string }): string {
-  const prefix = collection.trim();
-  const tail = need.name && !need.id.includes(need.name) ? `${need.id}-${need.name}` : need.id;
-  const name = prefix ? `${prefix}-${tail}` : tail;
-  return name.length > MAX_GROUP_NAME ? name.slice(0, MAX_GROUP_NAME) : name;
+  const id = need.id.trim();
+  const match = /^(R-\d{8})-(.+)$/.exec(id);
+  const name = need.name.trim();
+  // 旧清单缺名称时 findNeedBrief 会直接回传 ID，从标准 ID 还原短名。
+  const title = name && name !== id ? name : match?.[2] ?? "";
+  let reference = id;
+  if (match && match[2].startsWith(title)) {
+    // 只剔除完整匹配的短名。同日重名保留 -2 等序号；改过名则保留原 ID。
+    const suffix = match[2].slice(title.length);
+    if (!suffix || /^-\d+$/.test(suffix)) reference = match[1] + suffix;
+  }
+
+  const label = collection.trim();
+  const full = [title, reference, label].filter(Boolean).join("-");
+  if (full.length <= MAX_GROUP_NAME) return full;
+
+  // 优先保住编号和集名；异常长的历史数据也给每个非空段留出至少一个完整字符。
+  const separators = [title, reference, label].filter(Boolean).length - 1;
+  const room = MAX_GROUP_NAME - separators;
+  const head = Math.min(2, title.length);
+  const number = clipGroupPart(reference, room - head - Math.min(2, label.length));
+  const tail = clipGroupPart(label, room - head - number.length);
+  return [clipGroupPart(title, room - number.length - tail.length), number, tail].filter(Boolean).join("-");
 }
 
 /**

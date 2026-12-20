@@ -5,7 +5,7 @@
  * 1. 每个阶段一张固定图片（`assets/group-avatar/*.png`，打包进 npm 包，不依赖工作区文件）；
  * 2. 图片上传一次拿到 `image_key` 后缓存在 `<工作区>/.pi/feishu/group-avatars.json`，之后只做 PATCH；
  * 3. 幂等**以飞书侧真实头像为准**（2026-12-08 修）：每轮先 GET 群信息比对头像 image_key，
- *    对不上就重设；manifest 的 `avatar_stage` 只是记录，不再单独作判据；
+ *    对不上就重设；本地运行态状态文件的 `avatar_stage` 只是记录，不再单独作判据（不写 manifest）；
  * 4. `PUT` 返回 `code=0` 不代表头像真生效（实测传一个不存在的 image_key 也返回 code 0，
  *    群头像会被飞书回退成默认表情图），所以设置完必须再 GET 校验一次，校验不过不写标记；
  * 5. 由 transport 启动的定时器每 5 分钟扫一遍（`知识库/需求池/{分析中,开发中,测试中,待发布}`），
@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debugLog } from "./debug.ts";
-import { setNeedAvatarStage } from "./requirement-pool.ts";
+import { readNeedRuntimeState, setNeedAvatarStage } from "./need-runtime-state.ts";
 import type { FeishuTransport } from "./transport.ts";
 
 /** 需要换头像的四个阶段（规划中不建群，已发生产群一般已解散） */
@@ -247,11 +247,12 @@ export function collectAvatarSyncItems(poolRoot: string): AvatarSyncItem[] {
         const data = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         const chatId = typeof data.group_chat_id === "string" ? data.group_chat_id : "";
         if (!chatId) continue;
+        const runtime = readNeedRuntimeState(dir);
         items.push({
           dir,
           chatId,
           stage,
-          avatarStage: typeof data.avatar_stage === "string" ? data.avatar_stage : undefined,
+          avatarStage: typeof runtime.avatar_stage === "string" ? runtime.avatar_stage : undefined,
         });
       } catch {
         continue;

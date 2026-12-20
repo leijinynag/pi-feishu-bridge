@@ -7,7 +7,7 @@
  * - 不推进阶段：任务留在原阶段（规划中也好、测试中也好），所以头像按**任务当前阶段**挂，
  *   规划中在 `GROUP_STAGES` 之外、没有头像图，留空等推进后由 5 分钟同步补上；
  * - 群公告是「已加入任务集」，不是「已排进版本」；
- * - 建群失败不回滚任何字段（阶段与集名本来就该保留），只写 `group_error` 并如实回报。
+ * - 建群失败不回滚任何字段（阶段与集名本来就该保留），只写本地运行态的 `group_error` 并如实回报。
  *
  * 幂等：manifest 已有 `group_chat_id` 就直接返回，不建第二个群、也不改群名
  * （非版本集换集时群名会落后，属于已知取舍：改名要 transport 且语义未定，先不动）。
@@ -76,7 +76,7 @@ export async function ensureCollectionGroup(input: {
 
   const created = await createRequirementGroup(input.transport, { name: groupName, memberOpenIds: members });
   if (!created.ok) {
-    // 失败原因写进 manifest：事后不用翻日志也能查（键 group_error）
+    // 失败原因写进本地运行态状态：事后不用翻日志也能查（键 group_error），不写仓库 manifest
     setNeedGroupError(brief.dir, created.error);
     debugLog("feishu.collection.group_failed", { id: input.id, collection, error: created.error });
     return { created: false, line: `✗ ${input.id} 建群失败：${created.error ?? "未知原因"}（任务集已写入）` };

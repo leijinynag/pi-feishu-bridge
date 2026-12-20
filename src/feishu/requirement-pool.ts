@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { writeFileAtomic } from "./atomic.ts";
 import type { ArgFormKind } from "./arg-forms.ts";
 import { debugLog } from "./debug.ts";
+import { replaceNeedRuntimeState } from "./need-runtime-state.ts";
 import { migrateCollections } from "./collection-migrate.ts";
 import { clearPoolDraft, readPoolDraft } from "./pool-draft.ts";
 import { COMPLETE_COMMAND } from "./release-complete.ts";
@@ -1306,12 +1307,16 @@ export function undoTask(
   delete moved.version;
   delete moved.plan_at;
   delete moved.avatar_stage;
-  // 撤销后重新推进到同一阶段必须能再播报一次，所以播报标记也要清
+  // 撤销后重新推进到同一阶段必须能再播报一次，所以播报/提前@ 标记也要清；
+  // 运行态标记全部改存本地状态文件，manifest 里的旧字段一并清掉并重置状态。
   delete moved.announced_stage;
+  delete moved.noticed_stages;
+  delete moved.group_error;
   const groupChatId = typeof moved.group_chat_id === "string" ? moved.group_chat_id : "";
   const name = typeof moved.name === "string" && moved.name ? moved.name : id;
   try {
     writeFileAtomic(join(target, "manifest.json"), `${JSON.stringify(moved, null, 2)}\n`);
+    replaceNeedRuntimeState(target, {});
   } catch (err) {
     // 目录已经搬走了，manifest 却没写成功 → 把目录搬回去，别留「目录在规划中、stage 还是开发中」的不一致
     try {
@@ -1583,22 +1588,6 @@ export function findNeedBrief(
 }
 
 /** 把建好的群 ID 写回 manifest；失败只记日志，不影响推进结果 */
-/**
- * 记录建群失败原因，便于排查（不改 stage，只加 group_error 键）
- */
-export function setNeedGroupError(needDir: string, error: string): void {
-  const file = join(needDir, "manifest.json");
-  try {
-    const text = readFileSync(file, "utf8");
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    parsed.group_error = error.slice(0, 200);
-    parsed.updated_at = new Date().toISOString();
-    writeFileAtomic(file, `${JSON.stringify(parsed, null, 2)}\n`);
-  } catch {
-    debugLog("feishu.pool.group_error_write_failed", { needDir });
-  }
-}
-
 export function setNeedGroupChat(needDir: string, chatId: string): boolean {
   const data = readManifest(needDir);
   if (!data) return false;
@@ -1615,38 +1604,6 @@ export function setNeedGroupChat(needDir: string, chatId: string): boolean {
   }
 }
 
-/**
- * 记录「这个群当前挂的是哪个状态的头像」。
- * 用它做幂等：同步任务每轮扫一遍，只有 `avatar_stage` 与目录阶段不一致时才改飞书群头像，
- * 避免每 5 分钟给所有群打一遍 PATCH。
- */
-/** 记下「已经播报过的阶段」，供状态播报定时器幂等（与头像分开记，互不影响） */
-export function setNeedAnnouncedStage(needDir: string, stage: string): void {
-  const file = join(needDir, "manifest.json");
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    parsed.announced_stage = stage;
-    parsed.updated_at = new Date().toISOString();
-    writeFileAtomic(file, `${JSON.stringify(parsed, null, 2)}\n`);
-  } catch (err) {
-    debugLog("feishu.group.announced_stage_write_failed", {
-      needDir,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-}
-
-export function setNeedAvatarStage(needDir: string, stage: string): void {
-  const file = join(needDir, "manifest.json");
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    parsed.avatar_stage = stage;
-    parsed.updated_at = new Date().toISOString();
-    writeFileAtomic(file, `${JSON.stringify(parsed, null, 2)}\n`);
-  } catch (err) {
-    debugLog("feishu.group.avatar_stage_write_failed", {
-      needDir,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-}
+// 运行态标记（announced_stage / avatar_stage / group_error / noticed_stages）统一落
+// 已忽略的 `.pi/feishu/need-runtime-state.json`，不再写仓库 manifest，避免后台定时器弄脏工作区。
+export { setNeedAnnouncedStage, setNeedAvatarStage, setNeedGroupError } from "./need-runtime-state.ts";

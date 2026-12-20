@@ -261,7 +261,7 @@ export class PiSessionTools {
    *
    * 为什么要模型主动调而不是桥接轮询：轮询看到的是「已经进阶段了」，那时开发/测试已经开始了；
    * 用户要的是「进来之前就告诉人」。所以由流程在收尾那一刻调一次，桥接只负责发。
-   * 幂等：服务端按 manifest 的 noticed_stages 去重，同一阶段重复调只回一句「已经 @ 过」。
+   * 幂等：服务端按本地运行态状态文件里的 noticed_stages 去重，同一阶段重复调只回一句「已经 @ 过」。
    */
   protected buildStageNotifyTool(sessionKey: string) {
     return {

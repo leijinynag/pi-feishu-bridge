@@ -3,14 +3,15 @@
  *
  * 为什么走定时器而不是回调：推进「开发中/测试中/待发布」发生在 Pi 侧（`kb_need_advance`），
  * 桥接进程拿不到那个事件；头像同步已经有 5 分钟一轮的扫描，播报搭同一班车，
- * 幂等靠 manifest 的 `announced_stage`（与 `avatar_stage` 分开记，互不影响）。
+ * 幂等靠本地运行态状态文件的 `announced_stage`（与 `avatar_stage` 分开记，互不影响）；
+ * 不写仓库 manifest，避免定时器弄脏工作区。
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { debugLog } from "./debug.ts";
 import { GROUP_STAGES, type GroupStage } from "./group-stage.ts";
-import { setNeedAnnouncedStage } from "./requirement-pool.ts";
 import { STAGE_OWNER } from "./requirement-pool.ts";
+import { readNeedRuntimeState, setNeedAnnouncedStage } from "./need-runtime-state.ts";
 import { readStageOwners, stageBinding, type StageOwners } from "./stage-owners.ts";
 import type { FeishuTransport } from "./transport.ts";
 
@@ -139,6 +140,7 @@ export function collectAnnouncementItems(poolRoot: string): AnnouncementItem[] {
         const data = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         const chatId = typeof data.group_chat_id === "string" ? data.group_chat_id : "";
         if (!chatId) continue;
+        const runtime = readNeedRuntimeState(dir);
         items.push({
           dir,
           chatId,
@@ -146,9 +148,9 @@ export function collectAnnouncementItems(poolRoot: string): AnnouncementItem[] {
           stage,
           version: typeof data.version === "string" && data.version ? data.version : undefined,
           announcedStage:
-            typeof data.announced_stage === "string" ? data.announced_stage : undefined,
-          noticedStages: Array.isArray(data.noticed_stages)
-            ? (data.noticed_stages as unknown[]).filter((s): s is string => typeof s === "string")
+            typeof runtime.announced_stage === "string" ? runtime.announced_stage : undefined,
+          noticedStages: Array.isArray(runtime.noticed_stages)
+            ? runtime.noticed_stages.filter((s): s is string => typeof s === "string")
             : undefined,
           ownerProduct: typeof data.owner_product === "string" ? data.owner_product : undefined,
           ownerProductOpenId:

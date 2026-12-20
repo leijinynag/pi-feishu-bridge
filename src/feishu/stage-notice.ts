@@ -6,14 +6,13 @@
  * 也就是流程走到那个节点的那一刻，由 Pi 侧主动调 `feishu_stage_notify` 工具发出，
  * 不再等轮询。进阶段时那条播报仍然发，但**不再重复 @ 同一个角色**（见 stage-announcement.ts）。
  *
- * 幂等：manifest 里记 `noticed_stages`（数组），同一阶段只提前 @ 一次；
- * 写失败不抛错，只是下次可能重复 @ 一次 —— 宁可恶心一次也不要漏通知。
+ * 幂等：本地运行态状态文件里记 `noticed_stages`（数组），同一阶段只提前 @ 一次；
+ * 不写仓库 manifest（避免后台写脏工作区）；写失败不抛错，只是下次可能重复 @ 一次。
  */
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
-import { writeFileAtomic } from "./atomic.ts";
-import { debugLog } from "./debug.ts";
 import { findNeedBrief } from "./requirement-pool.ts";
+import { markStageNoticedState, readNoticedStagesState } from "./need-runtime-state.ts";
 import { readStageOwners, stageBinding } from "./stage-owners.ts";
 import { formatMentions } from "./stage-announcement.ts";
 
@@ -74,33 +73,14 @@ function readManifestJson(needDir: string): Record<string, unknown> {
   }
 }
 
-/** 读 manifest 里已提前 @ 过的阶段；读不到就当空数组 */
+/** 读本地运行态状态里已提前 @ 过的阶段；读不到就当空数组 */
 export function readNoticedStages(needDir: string): string[] {
-  const raw = readManifestJson(needDir).noticed_stages;
-  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+  return readNoticedStagesState(needDir);
 }
 
 /** 记下「这个阶段已经提前 @ 过」，幂等；失败只留痕不抛 */
 export function markStageNoticed(needDir: string, stage: string): boolean {
-  const file = join(needDir, "manifest.json");
-  try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-    const list = Array.isArray(parsed.noticed_stages)
-      ? (parsed.noticed_stages as unknown[]).filter((item): item is string => typeof item === "string")
-      : [];
-    if (!list.includes(stage)) list.push(stage);
-    parsed.noticed_stages = list;
-    parsed.updated_at = new Date().toISOString();
-    writeFileAtomic(file, `${JSON.stringify(parsed, null, 2)}\n`);
-    return true;
-  } catch (err) {
-    debugLog("feishu.stage_notice.mark_failed", {
-      needDir,
-      stage,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return false;
-  }
+  return markStageNoticedState(needDir, stage);
 }
 
 /**

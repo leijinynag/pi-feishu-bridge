@@ -177,7 +177,7 @@ export function createFeishuServices(
   });
   // 阶段「提前 @」：分析完成/开发完成那一刻由模型调 feishu_stage_notify 主动发，
   // 不等桥接那轮 5 分钟的目录轮询（轮询只能看到「已经进阶段了」，那时活儿已经开始了）。
-  // 发送成功才记 noticed_stages；发失败不记，下次进阶段那条播报照旧 @ 人，不会漏通知。
+  // 发送成功才记本地运行态状态里的 noticed_stages；发失败不记，下次进阶段那条播报照旧 @ 人，不会漏通知。
   conversations.setStageNoticeSender(async (_key, needId, stage, note) => {
     const activeTransport = getTransport();
     if (!activeTransport) return { ok: false, message: "飞书连接未启动，跳过阶段 @，继续原流程。" };

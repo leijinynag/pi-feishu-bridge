@@ -78,7 +78,7 @@ export async function provisionGroupsFor(
     const groupName = buildGroupName(version, brief);
     const created = await createRequirementGroup(transport, { name: groupName, memberOpenIds: members });
     if (!created.ok) {
-      // 把失败原因写进 manifest，事后不用翻日志也能查（键 group_error）
+      // 把失败原因写进本地运行态状态，事后不用翻日志也能查（键 group_error），不写仓库 manifest
       setNeedGroupError(brief.dir, created.error);
       lines.push(`✗ ${id} ${created.error}`);
       continue;

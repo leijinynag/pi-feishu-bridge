@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildUndoNoticeText, undoTaskWithNotice } from "../src/feishu/undo-notice.ts";
+import { readNeedRuntimeState } from "../src/feishu/need-runtime-state.ts";
 import { provisionGroupsFor } from "../src/feishu/message-handler.ts";
 import type { FeishuTransport } from "../src/feishu/transport.ts";
 
@@ -121,7 +122,9 @@ test("TC-POOL-80 撤销后群头像回到分析中、群里 @所有人 说明，
   assert.equal(manifest.stage, "规划中");
   assert.equal(manifest.version, undefined);
   assert.equal(manifest.plan_at, undefined);
-  assert.equal(manifest.avatar_stage, "分析中");
+  assert.equal(manifest.avatar_stage, undefined, "运行态标记不再写回仓库 manifest");
+  assert.equal(readNeedRuntimeState(dir).avatar_stage, "分析中");
+  assert.equal(readNeedRuntimeState(dir).announced_stage, undefined);
   // 群保留：撤销不解散群
   assert.equal(manifest.group_chat_id, "oc_existing");
 
@@ -174,7 +177,9 @@ test("TC-POOL-84 已有群的任务重新推进：复用原群补人，不改群
 
   const dir = join(root, "知识库", "需求池", "分析中", "R-20261201-demo");
   const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8")) as Record<string, unknown>;
-  assert.equal(manifest.avatar_stage, "分析中");
-  assert.equal(manifest.announced_stage, "分析中");
+  const runtime = readNeedRuntimeState(dir);
+  assert.equal(runtime.avatar_stage, "分析中");
+  assert.equal(runtime.announced_stage, "分析中");
+  assert.equal(manifest.avatar_stage, "", "复用旧群时运行态标记只落本地状态");
   assert.equal(manifest.group_chat_id, "oc_existing");
 });

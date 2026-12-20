@@ -13,6 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { applyCollectionAssignment } from "../src/feishu/collection-provision.ts";
+import { readNeedRuntimeState } from "../src/feishu/need-runtime-state.ts";
 import { handleDraftAddCard } from "../src/feishu/pool-intent-actions.ts";
 import { draftFixture } from "./pool-draft-fixture.ts";
 import { buildCollectionGroupName } from "../src/feishu/group-provision.ts";
@@ -103,6 +104,7 @@ test("TC-POOL-161 规划中任务入非版本集：需求名在前、集名在�
   assert.equal(manifest.group_chat_id, "oc_collection_group");
   // 规划中没有头像资源：不许写 avatar_stage，推进后由定时同步补
   assert.equal(manifest.avatar_stage, undefined);
+  assert.equal(readNeedRuntimeState(dir).avatar_stage, undefined);
   assert.ok(result.lines.some((line) => line.includes("已建群「丙-R-20261206-g1-线上问题」")), result.lines.join("|"));
 });
 
@@ -158,8 +160,9 @@ test("TC-POOL-163 从版本集移出到普通集且原本无群：补建群、�
   const creates = chatCreates(calls);
   assert.equal(creates.length, 1, `移出后无群要补建：${JSON.stringify(calls)}`);
   assert.equal((creates[0].data as { name?: string }).name, "戊-R-20261206-g3-线上问题");
-  // 已推进任务要立刻挂当前阶段头像，不能等 5 分钟同步
-  assert.equal(manifest.avatar_stage, "分析中");
+  // 已推进任务要立刻挂当前阶段头像，不能等 5 分钟同步；只写本地状态，不写 manifest
+  assert.equal(manifest.avatar_stage, undefined);
+  assert.equal(readNeedRuntimeState(dir).avatar_stage, "分析中");
 });
 
 test("TC-POOL-164 草稿入池到非版本集：建群、群名带集名、不带 v 前缀", async () => {

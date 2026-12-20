@@ -229,6 +229,10 @@ export class FeishuMessageHandler {
         },
         card,
         useStreaming ? (delta) => card.append(delta) : undefined,
+        cfg?.appId ? {
+          appId: cfg.appId, messageId: msg.messageId, senderOpenId: msg.senderOpenId,
+          chatId: msg.chatId, chatType: msg.chatType, topic: isTopicMessage(msg),
+        } : undefined,
       );
       if (pendingIntake) {
         await sendIntakeCardAfterDraft({

@@ -195,9 +195,9 @@ export class CardKitStream {
     void this.startImmediately();
   }
 
-  ensureFinal(text: string): void {
+  ensureFinal(text: string, replace = false): void {
     if (!text) return;
-    if (!this.fullText.trim() || text.length >= this.fullText.length) {
+    if (replace || !this.fullText.trim() || text.length >= this.fullText.length) {
       this.fullText = text;
     }
   }

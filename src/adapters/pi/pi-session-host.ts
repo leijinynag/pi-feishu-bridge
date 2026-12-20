@@ -21,6 +21,7 @@ import { createFeishuUiContext } from "./feishu-ui-context.ts";
 import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
 import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
+import { externalOutput } from "./turn-output.ts";
 import { watchSessionBus } from "./pi-mcp-status.ts";
 import type { ConversationTimeouts, NewSessionNameResolver, RuntimeModel } from "../../feishu/runtime.ts";
 import { PiSessionTools, type ActiveRun } from "./pi-session-tools.ts";
@@ -451,6 +452,7 @@ export abstract class PiSessionHost extends PiSessionTools {
     }
     this.bridge?.attachSession(key, session.sessionId);
     // 会话级长期订阅：保证 text_delta 在 prompt 期间一定能收到
+    const background = externalOutput(session.sessionId, workspaceCwd);
     session.subscribe((event: any) => {
       const run = this.activeRuns.get(key);
       this.forwardSessionEvent(key, monitor, event, run?.status);
@@ -462,17 +464,16 @@ export abstract class PiSessionHost extends PiSessionTools {
         else if (run.status && typeof (run.status as any).append === "function") {
           (run.status as any).append(delta);
         }
-      } else if (delta && !run) {
-        // 没有 prompt 占用时来的增量：异步子 agent 完成 / 后台任务回传唤醒的这一轮。
-        // 原来这里静默丢弃，用户永远等不到「结果出来了」；现在接到兜底卡上。
+      } else if (delta && !run && !background.held()) {
         this.externalCards.observeDelta(key, delta);
       }
       if (!run) {
-        // 外部唤醒轮的边界：agent_start 开轮、agent_end/agent_settled 收尾。
-        // prompt 轮里 run 一定存在（activeRuns 在 runPrompt 之前就 set），所以不会误判。
-        if (event.type === "agent_start") this.externalCards.begin(key, "agent_start");
+        if (event.type === "agent_start") {
+          background.begin();
+          this.externalCards.begin(key, "agent_start");
+        }
         if (event.type === "agent_end" || event.type === "agent_settled") {
-          void this.externalCards.end(key, () => extractLastAssistantText(session));
+          void this.externalCards.end(key, () => extractLastAssistantText(session), background.end());
         }
       }
       if (event.type === "message_end") {

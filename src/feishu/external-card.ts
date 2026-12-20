@@ -22,7 +22,7 @@
 /** 兜底卡只用到这三件事，保持与 ReplyCard 解耦，便于单测注入假实现 */
 export type ExternalCardSink = {
   append(delta: string): void;
-  ensureFinal(text: string): void;
+  ensureFinal(text: string, replace?: boolean): void;
   finish(status: "done" | "failed" | "stopped", note?: string): Promise<void>;
 };
 
@@ -126,9 +126,14 @@ export class ExternalCardController {
   }
 
   /** 轮次结束：把最后一条 assistant 文本定稿后收尾；整轮无文本则不发卡 */
-  async end(key: string, readFinalText: () => string): Promise<void> {
+  async end(key: string, readFinalText: () => string, verified?: string): Promise<void> {
     const state = this.turns.get(key);
     if (!state) return;
+    // 核验期间可能没有任何增量，或开卡还未返回。两条路径都只能展示定稿。
+    if (verified) {
+      state.pending = verified;
+      if (!state.sink) this.ensureCard(key, state);
+    }
     this.turns.delete(key);
     state.closed = true;
     if (state.opening) {
@@ -144,12 +149,12 @@ export class ExternalCardController {
     }
     let finalText = "";
     try {
-      finalText = readFinalText() || "";
+      finalText = verified || readFinalText() || "";
     } catch (error) {
       this.log("feishu.external_card.final_text_failed", { key, error: errorMessage(error) });
     }
     try {
-      if (finalText) sink.ensureFinal(finalText);
+      if (finalText) sink.ensureFinal(finalText, Boolean(verified));
       await sink.finish("done");
       this.log("feishu.external_card.finished", {
         key,

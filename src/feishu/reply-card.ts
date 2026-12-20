@@ -44,7 +44,7 @@ export type ReplyCardSink = {
   stopImmediately(note?: string): Promise<void>;
   finish(status: ReplyCardFinalStatus, note?: string): Promise<void>;
   append(delta: string): void;
-  ensureFinal(text: string): void;
+  ensureFinal(text: string, replace?: boolean): void;
   /** 进入选择题等待：定格当前段，不再往这张卡写正文 */
   pauseForAsk(note?: string): Promise<void>;
   /** 问答结束：把暂停卡翻成「已选择」，再开一段新的回复卡 */
@@ -270,8 +270,14 @@ export class ReplyCard implements ReplyCardSink {
    * - 长度与 delta 累加对得上（= 整轮）→ 按本段 offset 切开，否则续段会把上一段重印一遍
    * - 对不上（只是最后一条消息）→ 沿用「谁长用谁」：宁可以 delta 累加为准，也不能丢字
    */
-  ensureFinal(text: string) {
+  ensureFinal(text: string, replace = false) {
     if (!text) return;
+    // 扩展核验后的定稿属于本段，不能再按上段偏移截断，也不能让较长的草稿胜出。
+    if (replace) {
+      this.body = text;
+      this.cardkit?.ensureFinal(text, true);
+      return;
+    }
     const deltaTotal = this.segmentStart + this.segmentDeltaChars;
     if (deltaTotal === text.length || this.segmentDeltaChars === 0) {
       const tail = text.slice(this.segmentStart);

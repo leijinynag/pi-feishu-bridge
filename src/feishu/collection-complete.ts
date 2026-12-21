@@ -24,7 +24,7 @@ import {
   invalidateVersionTasks,
   type ReleaseTask,
 } from "./release-tasks.ts";
-import { TEMPORARY_COLLECTION_NAME, closeCollection, findCollection } from "./collections.ts";
+import { TEMPORARY_COLLECTION_NAME, closeCollection, findCollection, isTemporaryCollectionName } from "./collections.ts";
 import { resolveChat } from "./announce-chat.ts";
 import { archiveCollectionMembers, type ArchiveRunCmd } from "./collection-archive.ts";
 import type { FeishuTransport } from "./transport.ts";
@@ -68,6 +68,12 @@ export async function completeCollection(input: {
   const name = input.collection.trim();
   const now = input.now ?? new Date();
   if (!name) return { ok: false, error: "缺少任务集名" };
+  if (isTemporaryCollectionName(name)) {
+    return {
+      ok: false,
+      error: `临时任务池只有一个「${TEMPORARY_COLLECTION_NAME}」，专供 hotfix 发版，不能用普通「完成版本」关闭；请在 hotfix 发版流程完成后由脚本收尾。`,
+    };
+  }
 
   const record = findCollection(input.poolRoot, name);
   if (!record) {

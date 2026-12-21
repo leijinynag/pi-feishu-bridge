@@ -22,7 +22,7 @@ import {
   type CompletionBlocker,
 } from "./release-tasks.ts";
 import { REVIEW_KINDS, type ReviewKind } from "./release-review.ts";
-import { readCollections, type CollectionRecord } from "./collections.ts";
+import { isTemporaryCollectionName, readCollections, type CollectionRecord } from "./collections.ts";
 import { backToPoolRow, buttonRow, panelButton } from "./pool-panel-ui.ts";
 
 /** 版本列表里一屏最多显示多少个版本（超出的用 /version-list 看） */
@@ -87,7 +87,10 @@ export type VersionRow = {
  * 和「空集」都放过去，用户点了才知道不行。
  */
 export function buildVersionRows(poolRoot: string): VersionRow[] {
-  return readCollections(poolRoot).map((record) => {
+  // 临时任务集专供 hotfix 发版，不在普通版本发版面板出现（普通版本任务集照常显示）
+  return readCollections(poolRoot)
+    .filter((record) => !isTemporaryCollectionName(record.name))
+    .map((record) => {
     const check = canCompleteVersion(poolRoot, record.name);
     // 行上的两个数字取**该集自己的成员**：版本口径会把 `v1.3.6` 与 `1.3.6` 归一后合并计数，
     // 两个集显示同一个 22 条（现网 669 条里 27 条有 collection、0 条有 version），
@@ -128,7 +131,7 @@ export function buildVersionsCard(input: { rows: VersionRow[]; cwd: string; pool
   const elements: object[] = [
     {
       tag: "markdown",
-      content: `点「发版审查」选审查口径；点「完成版本」会先列出还没上线的需求，全部发生产后才能确认完成。${formatUnassignedLine(input.poolRoot)}${more}`,
+      content: `点「发版审查」选审查口径；点「完成版本」会先列出还没上线的需求，全部发生产后才能确认完成。临时任务集走 hotfix 发版，不在此面板。${formatUnassignedLine(input.poolRoot)}${more}`,
     },
     { tag: "hr" },
   ];

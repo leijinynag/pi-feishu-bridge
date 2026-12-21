@@ -251,7 +251,10 @@ export async function handlePoolPanelAction(input: {
       : sameNameClosed
         ? {
             level: "error",
-            content: `任务集「${panelAction.name.trim()}」已关闭，不能再收任务：换个名字建新的，或先在任务集页把它删掉`,
+            content:
+              panelAction.name.trim() === "临时任务集"
+                ? "临时任务集（hotfix 专用）已关闭；下次归集/新建任务时会自动重开，不用另建临时集"
+                : `任务集「${panelAction.name.trim()}」已关闭，不能再收任务：换个名字建新的，或先在任务集页把它删掉`,
           }
         : {
             level: "success",

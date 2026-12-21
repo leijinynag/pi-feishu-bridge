@@ -11,7 +11,7 @@
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { readCollections } from "./collections.ts";
+import { isTemporaryCollectionName, readCollections } from "./collections.ts";
 import { debugLog } from "./debug.ts";
 import { PLANNING_STAGE_DIR } from "./pool-types.ts";
 import { REQUIREMENT_STATUS_DIRS } from "./requirement-list.ts";
@@ -102,7 +102,19 @@ export function readReleaseTasks(poolRoot: string): ReleaseTask[] {
  * 过滤掉的话临时任务集里的需求永远算不进版本口径（`total` 恒为 0、完成按钮永远是灰的）。
  */
 export function versionCollectionNames(poolRoot: string): string[] {
-  return readCollections(poolRoot).map((c) => c.name);
+  // 临时任务集专供 hotfix 发版，不进普通版本发版面板/完成版本；普通版本任务集仍照常列出
+  return readCollections(poolRoot)
+    .filter((c) => !isTemporaryCollectionName(c.name))
+    .map((c) => c.name);
+}
+
+/** 登记在册的临时任务池名字集合（用于从普通发版口径里排除，避免被算成「未归属」） */
+function temporaryCollectionNames(poolRoot: string): Set<string> {
+  return new Set(
+    readCollections(poolRoot)
+      .filter((c) => isTemporaryCollectionName(c.name))
+      .map((c) => c.name),
+  );
 }
 
 export type VersionTasksResult = {
@@ -124,6 +136,7 @@ export type VersionTasksResult = {
  */
 export function versionTasks(poolRoot: string, version: string): VersionTasksResult {
   const target = normalizeVersion(version);
+  const tempNames = temporaryCollectionNames(poolRoot);
   const collections = new Map(versionCollectionNames(poolRoot).map((name) => [name, normalizeVersion(name)]));
   const all = readReleaseTasks(poolRoot);
   const tasks: ReleaseTask[] = [];
@@ -131,6 +144,14 @@ export function versionTasks(poolRoot: string, version: string): VersionTasksRes
   const viaCollection = new Set<string>();
 
   for (const task of all) {
+    // 临时任务集成员走 hotfix，不属于普通版本发版口径；也不能算「未归属」污染面板提示
+    if (task.collection && (tempNames.has(task.collection) || isTemporaryCollectionName(task.collection))) {
+      if (normalizeVersion(task.collection) === target) {
+        tasks.push(task);
+        viaCollection.add(task.collection);
+      }
+      continue;
+    }
     // 已发生产不再看未归属：存量 500+ 条没有 version，计进去就永远归不了零
     const isActive = (ACTIVE_STAGE_DIRS as readonly string[]).includes(task.stage);
     if (task.version) {
@@ -161,10 +182,12 @@ export function versionTasks(poolRoot: string, version: string): VersionTasksRes
  */
 export function unassignedTasks(poolRoot: string): ReleaseTask[] {
   const collections = new Set(versionCollectionNames(poolRoot));
+  const tempNames = temporaryCollectionNames(poolRoot);
   return readReleaseTasks(poolRoot).filter((task) => {
     if (!(ACTIVE_STAGE_DIRS as readonly string[]).includes(task.stage)) return false;
     if (task.version) return false;
     if (task.collection && collections.has(task.collection)) return false;
+    if (task.collection && (tempNames.has(task.collection) || isTemporaryCollectionName(task.collection))) return false;
     return true;
   });
 }

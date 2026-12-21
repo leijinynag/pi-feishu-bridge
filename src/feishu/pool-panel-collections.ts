@@ -7,7 +7,12 @@
  * 重开是自动关集（scripts/deploy/collection_auto_close.py：集内需求全部发生产就关）的
  * 反向入口 —— 没有它，同一个集想再收任务只能手改 任务集.json（2026-12-14 用户拍板补上）。
  */
-import { formatCollectionList, readCollections, reopenCollection } from "./collections.ts";
+import {
+  TEMPORARY_COLLECTION_NAME,
+  formatCollectionList,
+  readCollections,
+  reopenCollection,
+} from "./collections.ts";
 import { allStageTasks } from "./requirement-pool.ts";
 import { resolveUserName } from "./user-name.ts";
 import { loadConfig } from "./config.ts";
@@ -36,7 +41,10 @@ export function renderCollectionsPage(
     if (record.state === "已关闭") {
       buttons.push({ label: "重开", action: { op: "collection-reopen", name: record.name } });
     }
-    buttons.push({ label: "删除", action: { op: "collection-delete-pick", name: record.name } });
+    // 唯一临时任务池（hotfix 专用）常驻，不允许删除；其他集可删
+    if (record.name !== TEMPORARY_COLLECTION_NAME) {
+      buttons.push({ label: "删除", action: { op: "collection-delete-pick", name: record.name } });
+    }
     items.push({ kind: "buttons", buttons });
   }
   return renderPoolPanel(root, {

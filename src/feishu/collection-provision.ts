@@ -11,7 +11,13 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ensureCollection, findCollection, removeCollectionRecord } from "./collections.ts";
+import {
+  TEMPORARY_COLLECTION_NAME,
+  ensureCollection,
+  findCollection,
+  removeCollectionRecord,
+  reopenCollection,
+} from "./collections.ts";
 import { planCollectionMove } from "./collection-version.ts";
 import { debugLog } from "./debug.ts";
 import { ensureCollectionGroup } from "./collection-group.ts";
@@ -75,11 +81,13 @@ export async function applyCollectionAssignment(input: {
   // 迁移期兜底：还没跑迁移的旧任务只有 version、没有 collection
   const currentCollectionEffective = currentCollection || currentVersion;
   const record = targetName ? findCollection(root, targetName) : undefined;
+  const targetIsTemporary = targetName === TEMPORARY_COLLECTION_NAME;
   const plan = planCollectionMove({
     collection: targetName,
     currentCollection: currentCollectionEffective,
     stage,
-    collectionClosed: record?.state === "已关闭",
+    // 唯一临时任务池 hotfix 关闭后再次归集时自动重开，不当作冻结集拒绝（也不允许另建新的临时集）
+    collectionClosed: record?.state === "已关闭" && !targetIsTemporary,
   });
   const now = new Date();
   const lines: string[] = [];
@@ -90,7 +98,7 @@ export async function applyCollectionAssignment(input: {
     case "reject-closed":
       return {
         ok: false,
-        lines: [`任务集「${plan.collection}」已关闭，不能再收任务；新建一个任务集再归集。`],
+        lines: [`任务集「${plan.collection}」已关闭，不能再收任务；请换一个活跃任务集。`],
       };
     case "noop": {
       // 已经就在目标集里：任务归属不动，但群若还没建就补建（2026-12-10 黄智样：「没群要建群」）。
@@ -100,6 +108,11 @@ export async function applyCollectionAssignment(input: {
           ? `= ${id} 已在任务集「${plan.collection}」，无需重复归集。`
           : `= ${id} 本来就未归集，无需操作。`,
       ];
+      if (targetIsTemporary && record?.state === "已关闭") {
+        const reopened = reopenCollection(root, targetName, now, { reopenedBy: input.operatorOpenId });
+        if (!reopened.ok) return { ok: false, lines: [`重开临时任务集失败：${reopened.error ?? "未知原因"}`] };
+        if (!reopened.already) lines.push(`临时任务集已自动重开（hotfix 专用池常驻复用）。`);
+      }
       if (plan.collection) {
         const grouped = await ensureCollectionGroup({
           transport,
@@ -126,6 +139,10 @@ export async function applyCollectionAssignment(input: {
     case "assign": {
       const ensured = ensureCollection(root, plan.collection, now);
       if (!ensured.ok) return { ok: false, lines: [`建任务集失败：${ensured.error ?? "未知原因"}`] };
+      if (targetIsTemporary && record?.state === "已关闭") {
+        const reopened = reopenCollection(root, targetName, now, { reopenedBy: input.operatorOpenId });
+        if (!reopened.ok) return { ok: false, lines: [`重开临时任务集失败：${reopened.error ?? "未知原因"}`] };
+      }
       writeFields(dir, { collection: plan.collection, version: "" }, now);
       lines.push(
         `已把 ${id} 归到任务集「${plan.collection}」${plan.from ? `（原「${plan.from}」）` : ""}；阶段仍是 ${stage}，归集不改阶段。`,

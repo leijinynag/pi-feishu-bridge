@@ -9,6 +9,7 @@
  */
 import type { PoolTask } from "./requirement-pool.ts";
 import { UNASSIGNED_COLLECTION } from "./pool-types.ts";
+import { isTemporaryCollectionName } from "./collections.ts";
 
 /** 一张参数卡片对应哪条命令 */
 export type ArgFormKind =
@@ -77,7 +78,10 @@ const FORM_META: Record<ArgFormKind, { title: string; hint: string }> = {
   "collection-move": { title: "任务集换池", hint: "选任务集与目标池，该集下的任务会一起换池（任务集本身不属于池）。" },
   "collection-rename": { title: "任务集改名", hint: "选任务集，填新名字（≤30 字）。" },
   "collection-delete": { title: "删除任务集", hint: "选任务集与删除方式；强删只把任务退回未归集，不删任务。" },
-  "collection-new": { title: "新建任务集", hint: "填集名（≤30 字）。任务集是独立分组，不属于任何池。" },
+  "collection-new": {
+    title: "新建任务集",
+    hint: "填集名（≤30 字）。任务集是独立分组，不属于任何池。临时任务池只有一个「临时任务集」，不能新建临时类任务集（如临时任务集（12.21）/临时池），直接选「临时任务集」即可。",
+  },
   "collection-merge": {
     title: "并入另一个任务集",
     hint: "选源任务集与目标任务集：源集下全部任务（含已上线）改到目标名下，源集记录删除；阶段、目录、需求群都不变。目标集已关闭会拦下。",
@@ -240,8 +244,12 @@ export function buildArgFormElements(
     }
     case "version-close":
     case "version-complete": {
-      // 2026-12-09 起关闭对象是任务集：下拉列当前登记过的集（含已关闭的，点了会走幂等补播报）
-      const options = data.collections.slice(0, MAX_FORM_ITEMS).map((item) => plainOption(item.name, item.name));
+      // 2026-12-09 起关闭对象是任务集：下拉列当前登记过的集（含已关闭的，点了会走幂等补播报）；
+      // 临时任务集专供 hotfix 发版，不进入普通发版关闭下拉
+      const options = data.collections
+        .filter((item) => !isTemporaryCollectionName(item.name))
+        .slice(0, MAX_FORM_ITEMS)
+        .map((item) => plainOption(item.name, item.name));
       if (options.length === 0) return undefined;
       select = { tag: "select_static", name: "v1", placeholder: { tag: "plain_text", content: "选任务集" }, options, required: true };
       break;

@@ -19,7 +19,7 @@ import {
   REVIEW_SUBMIT_BUTTON_NAME,
 } from "../src/feishu/release-cards.ts";
 import { formatCompleteCollectionReply } from "../src/feishu/release-complete.ts";
-import { completeCollectionWithNotice } from "../src/feishu/collection-complete.ts";
+import { completeCollection, completeCollectionWithNotice } from "../src/feishu/collection-complete.ts";
 import { readArgFormData } from "../src/feishu/pool-panel-actions.ts";
 import { createCardActionHandler } from "../src/feishu/card-actions.ts";
 import { poolRootOf, runPoolCommand } from "../src/feishu/requirement-pool.ts";
@@ -409,7 +409,7 @@ test("TC-F-RELEASE-002-45 补归属拒绝两类：已上线需求、已关闭版
   assert.doesNotMatch(readFileSync(join(root, "待发布", "R-NEW", "manifest.json"), "utf8"), /"version":\s*"0\.8"/);
 });
 
-test("TC-POOL-189 发版清单含「临时任务集」：不再按版本号形态过滤，成员计得进 total", async () => {
+test("TC-POOL-189 唯一临时任务池只在 hotfix 口径：普通发版清单不含临时任务集，完成版本会拒绝", async () => {
   const { root } = makeWorkspace();
   writeFileSync(
     join(root, "任务集.json"),
@@ -424,18 +424,22 @@ test("TC-POOL-189 发版清单含「临时任务集」：不再按版本号形�
   const rows = buildVersionRows(root);
   assert.deepEqual(
     rows.map((row) => [row.record.name, row.total, row.pending]),
-    [
-      ["1.3.7", 0, 0],
-      ["临时任务集", 1, 1],
-    ],
-    "临时任务集要出现在清单里，且按 collection 归属算得出成员数（过滤版本号形态时 total 恒为 0）",
+    [["1.3.7", 0, 0]],
+    "临时任务集专供 hotfix，不出现在普通版本发版清单里",
   );
-  const tmp = rows.find((row) => row.record.name === "临时任务集");
-  assert.equal(tmp!.canComplete, false, "成员还没上线，「完成版本」不能放行");
 
-  // 「完成版本」表单的下拉本来就来自任务集清单，临时任务集必须能选到
+  // 普通「完成版本」入口必须拒绝临时任务集，提示走 hotfix
+  const result = await completeCollection({
+    transport: { requestApi: async () => ({ data: {} }) } as unknown as FeishuTransport,
+    poolRoot: root,
+    collection: "临时任务集",
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /hotfix/);
+
+  // 下拉数据里仍保留任务集记录（面板其它页要用），但普通发版关闭下拉会过滤掉它
   const data = readArgFormData(root);
-  assert.ok(data.collections.some((item) => item.name === "临时任务集"), "完成版本下拉要能选临时任务集");
+  assert.ok(data.collections.some((item) => item.name === "临时任务集"), "面板原始任务集清单仍能读到临时任务集");
 });
 
 test("TC-POOL-190 临时任务集不建群：关闭回复不把「找不到播报群」当失败", async () => {

@@ -4,8 +4,9 @@
  * 设计口径（docs/任务池与任务集统一-设计.md）：
  * - 只有「任务池」与「任务集」两个概念，版本并入任务集；
  * - 任务集**不属于任何池**，一个任务同一时刻只属于一个任务集（manifest 的 `collection` 单值）；
- * - 预置一个「临时任务集」，可另建多个，名字全局唯一；
- * - 集有两种状态：活跃 / 已关闭。关闭是发版流程的唯一结果，关闭后不再收新成员、不可重开；
+ * - 全系统只有一个临时任务池「临时任务集」，不允许再建第二个临时类任务集；它专供 hotfix 发版，
+ *   不走普通版本发版面板，hotfix 完成后由发版脚本关闭，下次归集临时池会自动重开；普通版本任务集仍可新建；
+ * - 集有两种状态：活跃 / 已关闭。关闭是发版流程的唯一结果，关闭后不再收新成员；
  * - 任务集本身不建目录：清单存在 `知识库/需求池/任务集.json`，任务靠 manifest 的 `collection` 字段归属。
  *   这样「空任务集」也能存在（只靠 manifest 聚合做不到这一点）。
  *
@@ -20,8 +21,19 @@ import { PLANNING_STAGE_DIR } from "./pool-types.ts";
 /** 任务集清单文件名（放在需求池根目录） */
 export const COLLECTION_STORE = "任务集.json";
 
-/** 预置任务集：默认存在，不用手动新建；不建群，只用来放还没分组的任务 */
+/** 唯一临时任务池：默认存在，不用手动新建；专供 hotfix 发版 */
 export const TEMPORARY_COLLECTION_NAME = "临时任务集";
+
+/**
+ * 是否是「临时类任务集」（包括规范名与历史日期名）。
+ * 全系统只允许规范名「临时任务集」存在；其他临时类名字一律拒绝创建/改名/并入。
+ */
+export function isTemporaryCollectionName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (trimmed === TEMPORARY_COLLECTION_NAME) return true;
+  return /^临时任务(集|池)/.test(trimmed) || /临时池$/.test(trimmed);
+}
 
 /** 任务集状态：活跃 = 还能进人；已关闭 = 发版完成后的冻结态 */
 export type CollectionState = "活跃" | "已关闭";
@@ -160,6 +172,13 @@ export function ensureCollection(
   const trimmed = name.trim();
   if (!trimmed) return { ok: false, created: false, error: "任务集名字不能为空" };
   if (trimmed.length > 30) return { ok: false, created: false, error: "任务集名字最长 30 个字符" };
+  if (isTemporaryCollectionName(trimmed) && trimmed !== TEMPORARY_COLLECTION_NAME) {
+    return {
+      ok: false,
+      created: false,
+      error: `临时任务池只有一个「${TEMPORARY_COLLECTION_NAME}」，不能新建「${trimmed}」；请直接使用「${TEMPORARY_COLLECTION_NAME}」`,
+    };
+  }
   const all = readCollections(poolRoot);
   if (all.some((c) => c.name === trimmed)) {
     return { ok: true, created: false };
@@ -196,9 +215,10 @@ export function formatCollectionList(
   }
   const lines: string[] = [`任务集 · 共 ${all.length + extra.length} 个`];
   for (const item of all) {
-    // 已关闭的集还要收人就是 bug，清单里必须一眼看出来
+    // 已关闭的集还要收人就是 bug，清单里必须一眼看出来；临时任务集标明 hotfix 专用
     const suffix = item.state === "已关闭" ? "，已关闭" : "";
-    lines.push(`· ${item.name}（${countOf(item.name)} 个任务${suffix}）`);
+    const hotfix = item.name === TEMPORARY_COLLECTION_NAME ? "，hotfix 专用" : "";
+    lines.push(`· ${item.name}（${countOf(item.name)} 个任务${suffix}${hotfix}）`);
   }
   if (extra.length > 0) {
     lines.push("【未登记的集（历史数据）】");
@@ -233,7 +253,11 @@ export function isCollectionClosed(poolRoot: string, name: string): boolean {
 
 /** 全部活跃集（用于下拉与「可归集」判断） */
 export function activeCollections(poolRoot: string): CollectionRecord[] {
-  return readCollections(poolRoot).filter((c) => c.state !== "已关闭");
+  // 临时任务集是唯一常驻 hotfix 池：即使刚被 hotfix 脚本关闭，也继续保留在下拉里，
+  // 提交时 applyCollectionAssignment / moveTaskToCollection 会自动重开它，避免用户另建新临时集。
+  return readCollections(poolRoot).filter(
+    (c) => c.state !== "已关闭" || c.name === TEMPORARY_COLLECTION_NAME,
+  );
 }
 
 /**

@@ -18,10 +18,12 @@ import { clearPoolDraft, readPoolDraft } from "./pool-draft.ts";
 import { COMPLETE_COMMAND } from "./release-complete.ts";
 import { ensureVersion, isVersionClosed, readVersions, type VersionRecord } from "./versions.ts";
 import {
+  TEMPORARY_COLLECTION_NAME,
   ensureCollection,
   findCollection,
   formatCollectionList,
   isCollectionClosed,
+  isTemporaryCollectionName,
   readCollections,
   removeCollectionRecord,
   reopenCollection,
@@ -445,9 +447,15 @@ export function createPlannedTask(
     // 任务集与池解耦（2026-12-03）：带集入池只登记集名，任务自己的 pool 照旧来自 input.pool
     const ensured = ensureCollection(poolRoot, collection, input.now);
     if (!ensured.ok) return { ok: false, error: ensured.error };
-    // 已关闭的集是发版完成后的冻结态：建任务直接落进去等于往台账里塞人，一律拒（2026-12-14）
+    // 已关闭的集是发版完成后的冻结态：建任务直接落进去等于往台账里塞人，一律拒（2026-12-14）。
+    // 唯一临时任务池是 hotfix 专用常驻池：关闭后再次使用自动重开，不要求新建第二个临时集。
     if (isCollectionClosed(poolRoot, collection)) {
-      return { ok: false, error: `任务集「${collection}」已关闭，不能再收任务；换一个活跃的任务集或新建一个` };
+      if (collection === TEMPORARY_COLLECTION_NAME) {
+        const reopened = reopenCollection(poolRoot, collection, input.now);
+        if (!reopened.ok) return { ok: false, error: reopened.error ?? "重开临时任务集失败" };
+      } else {
+        return { ok: false, error: `任务集「${collection}」已关闭，不能再收任务；换一个活跃的任务集或新建一个` };
+      }
     }
   }
   const nowIso = input.now.toISOString();
@@ -783,9 +791,15 @@ export function moveTaskToCollection(
   // 任务集不属于池：建集时只传名字（任务自己的 pool 保持不变，可跨池归集）
   const ensured = ensureCollection(poolRoot, name, now);
   if (!ensured.ok) return { ok: false, error: ensured.error };
-  // 已关闭的集不能再收任务（2026-12-14）：/task-move 文本命令走这里，先前只有归集卡那边拦
+  // 已关闭的集不能再收任务（2026-12-14）：/task-move 文本命令走这里，先前只有归集卡那边拦。
+  // 唯一临时任务池例外：它专供 hotfix，关闭后再次移入自动重开，不另建第二个临时集。
   if (isCollectionClosed(poolRoot, name)) {
-    return { ok: false, error: `任务集「${name}」已关闭，不能再收任务；新建一个活跃的任务集再移入` };
+    if (name === TEMPORARY_COLLECTION_NAME) {
+      const reopened = reopenCollection(poolRoot, name, now);
+      if (!reopened.ok) return { ok: false, error: reopened.error ?? "重开临时任务集失败" };
+    } else {
+      return { ok: false, error: `任务集「${name}」已关闭，不能再收任务；换一个活跃的任务集再移入` };
+    }
   }
   data.collection = name;
   data.updated_at = now.toISOString();
@@ -847,6 +861,12 @@ export function renameCollection(
   const newName = to.trim();
   if (!oldName || !newName) return { ok: false, moved: 0, error: "任务集名字不能为空" };
   if (newName.length > 30) return { ok: false, moved: 0, error: "任务集名字最长 30 个字符" };
+  if (oldName === TEMPORARY_COLLECTION_NAME) {
+    return { ok: false, moved: 0, error: `「${TEMPORARY_COLLECTION_NAME}」是唯一临时任务池，不能改名` };
+  }
+  if (isTemporaryCollectionName(newName)) {
+    return { ok: false, moved: 0, error: `临时任务池只有一个「${TEMPORARY_COLLECTION_NAME}」，不能改成「${newName}」` };
+  }
   if (oldName === newName) return { ok: true, moved: 0 };
   const record = findCollection(poolRoot, oldName);
   // 历史数据里可能有「只在任务上、没进清单」的集：只要任务里有这个名字就允许改名，
@@ -912,14 +932,30 @@ export function mergeCollection(
   if (!source || !target) return { ok: false, moved: 0, error: "源任务集与目标任务集都不能为空" };
   if (source === target) return { ok: false, moved: 0, error: "源任务集与目标任务集相同，不用合并" };
   if (target.length > 30) return { ok: false, moved: 0, error: "任务集名字最长 30 个字符" };
+  if (source === TEMPORARY_COLLECTION_NAME) {
+    return { ok: false, moved: 0, error: `「${TEMPORARY_COLLECTION_NAME}」是唯一临时任务池，不能并入别的集` };
+  }
+  if (isTemporaryCollectionName(target) && target !== TEMPORARY_COLLECTION_NAME) {
+    return {
+      ok: false,
+      moved: 0,
+      error: `临时任务池只有一个「${TEMPORARY_COLLECTION_NAME}」，不能并入「${target}」`,
+    };
+  }
 
-  const targetRecord = findCollection(poolRoot, target);
-  // 往冻结的批次里塞任务会让版本统计再次失真，所以已关闭的集不能当目标
+  let targetRecord = findCollection(poolRoot, target);
+  // 往冻结的批次里塞任务会让版本统计再次失真，所以已关闭的集一般不能当目标；
+  // 唯一临时任务池例外：被 hotfix 关闭后再次合并进来会自动重开。
+  if (targetRecord?.state === "已关闭" && target === TEMPORARY_COLLECTION_NAME) {
+    const reopened = reopenCollection(poolRoot, target, now);
+    if (!reopened.ok) return { ok: false, moved: 0, error: reopened.error ?? "重开临时任务集失败" };
+    targetRecord = findCollection(poolRoot, target);
+  }
   if (targetRecord?.state === "已关闭") {
     return {
       ok: false,
       moved: 0,
-      error: `任务集「${target}」已关闭，不能并进去；先新建一个活跃的任务集再合并`,
+      error: `任务集「${target}」已关闭，不能并进去；换一个活跃的任务集再合并`,
     };
   }
   const sourceRecord = findCollection(poolRoot, source);
@@ -991,6 +1027,9 @@ export function deleteCollection(
   options: { deferTasks?: boolean } = {},
 ): { ok: boolean; released: number; error?: string; tasks?: CollectionMember[] } {
   const name = collection.trim();
+  if (name === TEMPORARY_COLLECTION_NAME) {
+    return { ok: false, released: 0, error: `「${TEMPORARY_COLLECTION_NAME}」是唯一临时任务池，不能删除；成员可移出或并入其它集` };
+  }
   const record = findCollection(poolRoot, name);
   // 未登记的集（只在任务上）同样可删（2026-12-01 修：原来看得见、删不掉）
   const tasks = collectionMembers(poolRoot, name);
@@ -1462,6 +1501,9 @@ export function runPoolCommand(
       }
       // 同名集已存在：已关闭的要明说不能收人（2026-12-14），否则「不用重复建」会让人以为拓它就能归集
       if (isCollectionClosed(pool.root, command.name)) {
+        if (command.name.trim() === TEMPORARY_COLLECTION_NAME) {
+          return `临时任务集（hotfix 专用）已关闭；下次归集/新建任务时会自动重开，不用另建临时集。`;
+        }
         return `任务集「${command.name}」已关闭，不能再收任务：换个名字建新的，或先在面板任务集页把它删掉。`;
       }
       return `任务集「${command.name}」已存在，不用重复建。`;

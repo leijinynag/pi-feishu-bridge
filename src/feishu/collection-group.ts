@@ -4,8 +4,8 @@
  *
  * 与版本集建群（`provision-groups.ts`）的四点区别：
  * - 群名用「需求名-编号-任务集名」，集名不额外补 v（`buildCollectionGroupName`）；
- * - 不推进阶段：任务留在原阶段（规划中也好、测试中也好），所以头像按**任务当前阶段**挂，
- *   规划中在 `GROUP_STAGES` 之外、没有头像图，留空等推进后由 5 分钟同步补上；
+ * - 不推进阶段：任务留在原阶段（规划中也好、测试中也好），头像按**任务当前阶段**挂
+ *   （规划中也有专属头像，2026-12-21 新增；阶段不在 AVATAR_STAGES 时才留空等推进后补）；
  * - 群公告是「已加入任务集」，不是「已排进版本」；
  * - 建群失败不回滚任何字段（阶段与集名本来就该保留），只写本地运行态的 `group_error` 并如实回报。
  *
@@ -23,7 +23,7 @@ import {
   setNeedGroupChat,
   setNeedGroupError,
 } from "./requirement-pool.ts";
-import { applyGroupStageAvatar, avatarCachePath, isGroupStage } from "./group-stage.ts";
+import { applyGroupStageAvatar, avatarCachePath, isAvatarStage, isGroupStage } from "./group-stage.ts";
 import {
   buildCollectionAnnouncementText,
   buildCollectionGroupName,
@@ -43,8 +43,8 @@ export type CollectionGroupResult = {
 /**
  * 确保任务有一个随任务集而建的群。
  *
- * `stage` 由调用方传入（它已经读过盘），不用这里再猜：规划中任务建群后不设头像，
- * 已推进任务要立刻挂对阶段头像，否则群里会顶着上一阶段的图。
+ * `stage` 由调用方传入（它已经读过盘），不用这里再猜：建群后立刻挂当前阶段头像
+ * （规划中也有专属头像），否则群里会顶着上一阶段的图或默认头像。
  */
 export async function ensureCollectionGroup(input: {
   transport: FeishuTransport;
@@ -84,8 +84,8 @@ export async function ensureCollectionGroup(input: {
 
   setNeedGroupChat(brief.dir, created.chatId);
   const managed = await setGroupManagers(input.transport, created.chatId, [managerOpenId]);
-  // 规划中不在 GROUP_STAGES：没有头像资源，等推进到分析中由定时同步补
-  if (isGroupStage(input.stage)) {
+  // 建群即挂当前阶段头像（规划中也有专属图）；阶段不在头像范围时留空等推进后由定时同步补
+  if (isAvatarStage(input.stage)) {
     if (await applyGroupStageAvatar(input.transport, created.chatId, input.stage, avatarCachePath(input.cwd))) {
       setNeedAvatarStage(brief.dir, input.stage);
     }

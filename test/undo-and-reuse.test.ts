@@ -2,7 +2,7 @@
  * 撤销收尾与「复用旧群」的用例（不联网：transport 是假的）。
  * 覆盖 2026-12-01 复盘出的两个真问题：
  * 1. 撤销后重新推进会再建一个群 → 复用原群，保留群名、补人、重发公告；
- * 2. 撤销后群头像停在旧阶段、群里没人知道 → 撤销时把头像改回「分析中」并在群里 @所有人 说明。
+ * 2. 撤销后群头像停在旧阶段、群里没人知道 → 撤销时把头像改回「规划中」并在群里 @所有人 说明。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -108,13 +108,13 @@ test("TC-POOL-87 复用旧群时同样把拉群操作人设为管理员", async 
   assert.deepEqual((manager?.data as { manager_ids?: string[] }).manager_ids, ["ou_operator"]);
 });
 
-test("TC-POOL-80 撤销后群头像回到分析中、群里 @所有人 说明，manifest 清空版本", async () => {
+test("TC-POOL-80 撤销后群头像回到规划中、群里 @所有人 说明，manifest 清空版本", async () => {
   const root = makeWorkspace({ ...baseManifest });
   const calls: Call[] = [];
   const text = await undoTaskWithNotice(makeTransport(calls), root, "1");
 
   assert.match(text, /已把「演示需求」（R-20261201-demo）从分析中退回规划中/);
-  assert.match(text, /群头像已改回「分析中」/);
+  assert.match(text, /群头像已改回「规划中」/);
   assert.match(text, /已在群里 @所有人 说明/);
 
   const dir = join(root, "知识库", "需求池", "规划中", "R-20261201-demo");
@@ -123,7 +123,7 @@ test("TC-POOL-80 撤销后群头像回到分析中、群里 @所有人 说明，
   assert.equal(manifest.version, undefined);
   assert.equal(manifest.plan_at, undefined);
   assert.equal(manifest.avatar_stage, undefined, "运行态标记不再写回仓库 manifest");
-  assert.equal(readNeedRuntimeState(dir).avatar_stage, "分析中");
+  assert.equal(readNeedRuntimeState(dir).avatar_stage, "规划中");
   assert.equal(readNeedRuntimeState(dir).announced_stage, undefined);
   // 群保留：撤销不解散群
   assert.equal(manifest.group_chat_id, "oc_existing");

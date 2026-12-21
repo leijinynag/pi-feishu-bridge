@@ -13,6 +13,7 @@ import {
   avatarAssetPath,
   avatarCachePath,
   collectAvatarSyncItems,
+  isAvatarStage,
   isGroupStage,
   planAvatarUpdates,
   applyGroupStageAvatar,
@@ -49,24 +50,29 @@ test.after(() => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
 });
 
-test("TC-POOL-25 五个阶段各有图片资源，且能定位到文件", () => {
+test("TC-POOL-25 六个阶段各有图片资源，且能定位到文件", () => {
   assert.deepEqual([...GROUP_STAGES], ["分析中", "开发中", "测试中", "待发布"]);
-  // 头像阶段比播报阶段多一个「已发生产」（2026-12-21 用户要求：上线后群头像换成已发布）
-  assert.deepEqual([...AVATAR_STAGES], ["分析中", "开发中", "测试中", "待发布", "已发生产"]);
+  // 头像阶段比播报阶段多「规划中」与「已发生产」（2026-12-21 用户要求：规划中建群即有头像、上线后换成已发布）
+  assert.deepEqual([...AVATAR_STAGES], ["规划中", "分析中", "开发中", "测试中", "待发布", "已发生产"]);
   for (const stage of AVATAR_STAGES) {
     const file = avatarAssetPath(stage);
     assert.ok(file.endsWith(".png"), file);
     const size = statSync(file).size;
     assert.ok(size > 1000, `${stage} 图片疑似损坏：${size} 字节`);
   }
-  // 五个阶段用的是五张不同的图
+  // 六个阶段用的是六张不同的图
   const paths = new Set(AVATAR_STAGES.map((stage) => avatarAssetPath(stage)));
-  assert.equal(paths.size, 5);
+  assert.equal(paths.size, 6);
+  assert.ok(avatarAssetPath("规划中").endsWith("planning.png"));
   assert.ok(avatarAssetPath("已发生产").endsWith("released.png"));
   // 非法阶段名不算（播报/建群仍只认四个推进阶段）
   assert.equal(isGroupStage("规划中"), false);
   assert.equal(isGroupStage("已发生产"), false);
   assert.equal(isGroupStage("开发中"), true);
+  // 头像阶段含规划中与已发生产
+  assert.equal(isAvatarStage("规划中"), true);
+  assert.equal(isAvatarStage("已发生产"), true);
+  assert.equal(isAvatarStage("不存在"), false);
 });
 
 test("TC-POOL-26 幂等计划：只挑「头像阶段 ≠ 所在阶段」且有群的", () => {
@@ -107,6 +113,22 @@ test("TC-POOL-27 扫需求池：只收有 group_chat_id 的，坏文件跳过", 
 
 test("TC-POOL-28 image_key 缓存落在工作区 .pi/feishu 下", () => {
   assert.equal(avatarCachePath("/w/x"), "/w/x/.pi/feishu/group-avatars.json");
+});
+
+// 2026-12-21 用户反馈「创建群聊后没有自动更新头像」：规划中目录的群也要进同步计划
+// （需求新建时就建群，任务停在规划中，之前规划中不在扫描范围，群一直是默认头像）
+test("TC-POOL-173 规划中目录的群也进头像同步，计划更新到规划中图", () => {
+  const root = makePool();
+  writeManifest(join(root, "规划中", "R-new"), { id: "R-new", group_chat_id: "oc_planning" });
+  const items = collectAvatarSyncItems(root);
+  const hit = items.find((item) => item.chatId === "oc_planning");
+  assert.ok(hit, "规划中的群应被扫到");
+  assert.equal(hit.stage, "规划中");
+  assert.ok(avatarAssetPath(hit.stage).endsWith("planning.png"));
+  assert.deepEqual(
+    planAvatarUpdates(items).map((item) => item.chatId),
+    ["oc_planning"],
+  );
 });
 
 // 2026-12-21 用户要求：已发布生产的也要把对应群聊头像更新为「已发布」

@@ -102,9 +102,10 @@ test("TC-POOL-161 规划中任务入非版本集：需求名在前、集名在�
   const manifest = readManifest(dir);
   assert.equal(manifest.collection, "线上问题");
   assert.equal(manifest.group_chat_id, "oc_collection_group");
-  // 规划中没有头像资源：不许写 avatar_stage，推进后由定时同步补
+  // 规划中也有专属头像（2026-12-21）：建群即挂上并只写本地状态，不写 manifest
   assert.equal(manifest.avatar_stage, undefined);
-  assert.equal(readNeedRuntimeState(dir).avatar_stage, undefined);
+  assert.equal(readNeedRuntimeState(dir).avatar_stage, "规划中");
+  assert.ok(calls.some((c) => c.method === "PUT" && /\/im\/v1\/chats\/oc_collection_group$/.test(c.url)), "应该 PUT 群头像");
   assert.ok(result.lines.some((line) => line.includes("已建群「丙-R-20261206-g1-线上问题」")), result.lines.join("|"));
 });
 

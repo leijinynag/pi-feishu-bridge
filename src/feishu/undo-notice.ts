@@ -3,11 +3,11 @@
  *
  * 背景（2026-12-01 复盘）：撤销只把任务搬回 `规划中` 并清 version/plan_at/avatar_stage，
  * 带来两个副作用——
- * 1. `规划中` 不在群头像扫描范围（`GROUP_STAGES` 只有四态），头像会一直停在撤销前的颜色，
- *    群里看着还像在开发；
+ * 1. 群头像会停在撤销前的颜色，群里看着还像在开发；
  * 2. 群里没有任何通知，成员不知道任务被撤了。
  *
- * 所以撤销改成走这里：先撤销，再把群头像改回「分析中」、往群里发一条退回说明。
+ * 所以撤销改成走这里：先撤销，再把群头像改回「规划中」（2026-12-21 起规划中有专属头像，
+ * 不再借用「分析中」）、往群里发一条退回说明。
  * 失败一律只影响提示文案，不回滚撤销结果（任务已经在规划中，硬失败比不一致更糟）。
  */
 import type { FeishuTransport } from "./transport.ts";
@@ -55,14 +55,14 @@ export async function undoTaskWithNotice(
   }
 
   const chatId = undone.groupChatId;
-  // 1) 头像回退：撤销后任务不在扫描范围，不主动改就一直是旧阶段色
-  const avatarOk = await applyGroupStageAvatar(transport, chatId, "分析中", avatarCachePath(cwd));
+  // 1) 头像回退：撤销后任务回到规划中，立刻换成「规划中」图（失败也有定时同步兜底）
+  const avatarOk = await applyGroupStageAvatar(transport, chatId, "规划中", avatarCachePath(cwd));
   const brief = findNeedBrief(root, id);
   if (avatarOk) {
-    if (brief) setNeedAvatarStage(brief.dir, "分析中");
-    lines.push("群头像已改回「分析中」。");
+    if (brief) setNeedAvatarStage(brief.dir, "规划中");
+    lines.push("群头像已改回「规划中」。");
   } else {
-    lines.push("群头像没改成功（接口调用失败），稍后 5 分钟一轮的同步也不会补，需要的话手工改。");
+    lines.push("群头像没改成功（接口调用失败），稍后 5 分钟一轮的同步会继续补，也可手工改。");
   }
 
   // 2) 群里说明一句，免得大家以为还在做

@@ -130,6 +130,13 @@ export interface ConversationRuntime {
   /** 供 /status 使用 */
   getStatus(key: string): ConversationStatus;
 
+  /**
+   * 是否有**任何**会话正在生成回复。
+   * 跨会话的重启/漂移处理用它：只看触发消息所在会话会漏掉「另一个群还在生成」的情况，
+   * 那时重启会把别的会话的「回复中」卡片打断。老实现可以不实现（调用方退回 getStatus）。
+   */
+  hasAnyActiveRun?(): boolean;
+
   /** 不创建会话；没有绑定则不读写任何草稿。 */
   getSessionId?(key: string): Promise<string | undefined>;
 

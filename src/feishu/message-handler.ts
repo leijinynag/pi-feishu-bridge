@@ -166,6 +166,17 @@ export class FeishuMessageHandler {
       // 改写放在去重之后：两条一模一样的 /set 仍按原文判重，不会被改写后的长文本掩盖
       if (pendingIntake) text = buildIntakeDraftInstruction(pendingIntake);
 
+      // 进程级前置门（安装漂移）：放在所有过滤之后、真正调模型之前。
+      // 返回非 undefined 表示已经接管这一轮（不发请求模型），本消息按已回复收尾。
+      if (this.hooks.beforePrompt) {
+        const guardReply = await this.hooks.beforePrompt({ msg, key });
+        if (guardReply !== undefined) {
+          if (guardReply) await transport.replyText(msg.messageId, guardReply);
+          await mark("replied");
+          return;
+        }
+      }
+
       const model = await this.conversations.getSelectedModel(key);
       const modelSupportsImage = Boolean(model?.supportsImage);
       debugLog("feishu.handler.model", {

@@ -39,6 +39,16 @@ export type RestartRequest = {
 
 export type FeishuMessageHandlerHooks = {
   restart?: (request: RestartRequest) => Promise<{ ok: boolean; error?: string }>;
+  /**
+   * 交给模型之前的进程级前置门（当前只有「安装漂移」用它）。
+   *
+   * 放在 handle 里而不是包住 transport 回调：去重/认领、空消息、重复内容、斜杠命令都先跑完，
+   * 只有真的要走模型的那一条才会碰到这里（否则群里的每条事件都能触发重启）。
+   *
+   * 返回值：undefined = 不管，继续原流程；`""` = 已处理，无需再回（如重启卡片已发）；
+   * 其他字符串 = 已处理，把这段文字回复到原消息（同时把「收到」表情和去重标记收尾）。
+   */
+  beforePrompt?: (input: { msg: FeishuMessage; key: string }) => Promise<string | undefined>;
   /** 定时任务服务：/sched 命令交给它处理（卡片面板、新建、一句话建任务） */
   schedule?: FeishuScheduleService;
   /** 审批闭环服务：/approvals 命令查「待我审批」（卡片里直接同意/拒绝） */

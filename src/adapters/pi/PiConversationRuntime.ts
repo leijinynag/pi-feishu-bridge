@@ -223,6 +223,11 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
     }
   }
 
+  /** 跨会话：只要有一个会话在生成就返回 true（安装漂移重启的保护伞） */
+  hasAnyActiveRun(): boolean {
+    return this.activeRuns.size > 0;
+  }
+
   async stopConversation(key: string, onReply: (text: string) => Promise<void>, runId?: string): Promise<StopConversationResult> {
     const active = this.activeRuns.get(key);
     if (!active) {

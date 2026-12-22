@@ -407,7 +407,9 @@ export function buildArgFormCommand(kind: ArgFormKind, formValue: Record<string,
     case "collection-merge":
       return v1 && v2 ? `/collection-merge ${v1} | ${v2}` : undefined;
     case "collection-new":
-      return text ? `/collection-new ${text} ${v2 || "临时池"}` : undefined;
+      // 任务集已与池解耦（2026-12-03）：/collection-new 把整段参数都当集名，
+      // 这里再拼 v2 或默认「临时池」会被存进集名（「临时任务集1222 临时池」），只传集名
+      return text ? `/collection-new ${text}` : undefined;
     case "pool-undo":
       return v1 ? `/pool-undo ${v1}` : undefined;
     case "version-new":

@@ -68,7 +68,10 @@ test("TC-POOL-47 卡片选项组装成等价命令，且能被 parsePoolCommand 
     ["collection-rename", { v1: "线上问题", text: "线上bug" }, "/collection-rename 线上问题 线上bug"],
     ["collection-delete", { v1: "线上问题", v2: "force" }, "/collection-delete 线上问题 --force"],
     ["collection-delete", { v1: "线上问题", v2: "only-empty" }, "/collection-delete 线上问题"],
-    ["collection-new", { text: "支付问题", v2: "版本池" }, "/collection-new 支付问题 版本池"],
+    ["collection-new", { text: "支付问题" }, "/collection-new 支付问题"],
+    // 表单没有池选项；就算老回调带了 v2（如版本池/临时池），也不能把池名拼进任务集名字里
+    ["collection-new", { text: "支付问题", v2: "版本池" }, "/collection-new 支付问题"],
+    ["collection-new", { text: "支付问题", v2: "临时池" }, "/collection-new 支付问题"],
     ["pool-undo", { v1: "R-20261130-已推进" }, "/pool-undo R-20261130-已推进"],
     ["version-new", { text: "1.5.0" }, "/version-new 1.5.0"],
     ["version-close", { v1: "1.4.0" }, "/version-close 1.4.0"],

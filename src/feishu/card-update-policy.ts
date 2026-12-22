@@ -1,6 +1,9 @@
 /** 首发、暂停和终态直达；运行中的同卡更新合并成一轮。 */
 export const CARD_UPDATE_INTERVAL_MS = 30_000;
 
+/** 运行中过程视窗只更新 progress 元件，独立节流，避免拖快正文/人数整卡刷新。 */
+export const LIVE_PROGRESS_REFRESH_MS = 1_000;
+
 /** 兼容旧的毫秒级配置。超出 Node 定时器范围会被当作 1ms，不能直接传给 setInterval。 */
 export function cardUpdateInterval(value?: number): number {
   return Number.isSafeInteger(value) && value >= CARD_UPDATE_INTERVAL_MS && value <= 2_147_483_647

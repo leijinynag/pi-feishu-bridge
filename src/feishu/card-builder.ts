@@ -19,13 +19,14 @@ const WAITING_TEXT = "正在回复…";
 const PAUSED_TEXT = "（已暂停，等你在选择题卡片上作答）";
 
 import { byteLength, renderSlowCalls, slowCallReport, type ProgressStepDetail } from "./progress-note.ts";
-import { clipMultiline, codeBlock, formatProgressLine } from "./progress-format.ts";
+import { clipMultiline, codeBlock, formatDuration, formatProgressLine } from "./progress-format.ts";
+import type { ThinkingSummary } from "./live-viewport.ts";
 
 /** 流式建卡、首次按需插入、普通更新和停止回调使用相同的组件 ID 和结构。 */
-export function buildProgressPanel(title?: string, body?: string) {
+export function buildProgressPanel(title?: string, body?: string, expanded = false) {
   if (!body?.trim()) return undefined;
   return {
-    tag: "collapsible_panel", element_id: "progress_panel", expanded: false,
+    tag: "collapsible_panel", element_id: "progress_panel", expanded,
     header: {
       title: { tag: "plain_text", content: title || "慢调用" },
       icon_position: "right", icon_expanded_angle: -180,
@@ -63,19 +64,61 @@ function buildStepPanel(step: ProgressStepDetail, scale = 1) {
   return collapsed(formatProgressLine(step, step.summary || step.args), elements);
 }
 
-function buildExecutionSummary(all: ProgressStepDetail[], status: ReplyCardStatus, body: string) {
+function buildThinkingPanel(thinking: ThinkingSummary, scale = 1) {
+  return collapsed(`**💭 思考过程 · ${formatDuration(thinking.ms)}**`, [{
+    tag: "markdown",
+    content: clipMultiline(thinking.text, Math.max(120, Math.floor(1200 * scale))) || "（无内容）",
+  }]);
+}
+
+function buildExecutionSummary(
+  all: ProgressStepDetail[],
+  status: ReplyCardStatus,
+  body: string,
+  thinking?: ThinkingSummary,
+) {
   const { title, steps } = slowCallReport(all);
-  if (!title) return undefined;
-  const summary = status === "done" ? `✅ ${title}` : title;
-  if (!steps.length) return { tag: "markdown", content: `<font color='grey'>${summary}</font>` };
+  if (!title && !thinking) return undefined;
+  const summary = title
+    ? `${status === "done" ? "✅ " : ""}${title}${thinking ? ` · 思考 ${formatDuration(thinking.ms)}` : ""}`
+    : `💭 思考过程 · ${formatDuration(thinking!.ms)}`;
+  if (!steps.length) {
+    return thinking
+      ? buildThinkingSummaryPanel(status, body, thinking, title)
+      : { tag: "markdown", content: `<font color='grey'>${summary}</font>` };
+  }
   // 飞书按卡片 JSON 的 UTF-8 字节数限制到 30KB。预留标题、指标和边框，不为长输出丢掉排名。
   const budget = 28_000 - byteLength(JSON.stringify(body));
   for (const scale of [1, 0.5, 0.25, 0.125]) {
-    const panel = collapsed(`**${summary}**`, steps.map(step => buildStepPanel(step, scale)));
+    const elements: object[] = [];
+    if (thinking) elements.push(buildThinkingPanel(thinking, scale));
+    elements.push(...steps.map(step => buildStepPanel(step, scale)));
+    const panel = collapsed(`**${summary}**`, elements);
     if (byteLength(JSON.stringify(panel)) <= budget) return panel;
   }
   // 长正文时退回紧凑详情，不重复正文；仍放不下时只保留统计。
-  return buildProgressPanel(summary, renderSlowCalls(steps, budget)) ?? { tag: "markdown", content: summary };
+  return buildProgressPanel(summary, renderSlowCalls(steps, budget))
+    ?? { tag: "markdown", content: summary };
+}
+
+function buildThinkingSummaryPanel(
+  status: ReplyCardStatus,
+  body: string,
+  thinking: ThinkingSummary,
+  title?: string,
+) {
+  const summary = title
+    ? `${status === "done" ? "✅ " : ""}${title} · 思考 ${formatDuration(thinking.ms)}`
+    : `💭 思考过程 · ${formatDuration(thinking.ms)}`;
+  const budget = 28_000 - byteLength(JSON.stringify(body));
+  for (const scale of [1, 0.5, 0.25]) {
+    const panel = collapsed(`**${summary}**`, [{
+      tag: "markdown",
+      content: clipMultiline(thinking.text, Math.max(120, Math.floor(1200 * scale))) || "（无内容）",
+    }]);
+    if (byteLength(JSON.stringify(panel)) <= budget) return panel;
+  }
+  return { tag: "markdown", content: `<font color='grey'>${summary}</font>` };
 }
 
 /** CardKit JSON 2.0 停止按钮（直接放在 elements 里，不用 1.0 的 action 模块） */
@@ -109,6 +152,8 @@ export function buildCardKitCardJson(input: {
   /** 有慢调用才插入；运行预览、暂停及停止回调都走同一折叠面板。 */
   progress?: string;
   progressTitle?: string;
+  /** 运行中的过程视窗默认展开；普通快照仍默认收起。 */
+  progressExpanded?: boolean;
   /**
    * 子 agent 横幅（element_id: subagents），放在进度区之前、正文之后的首行。
    * - `undefined` = 不插入该元件（没开流式/没预留）
@@ -119,6 +164,8 @@ export function buildCardKitCardJson(input: {
   title?: string;
   /** 收尾卡需全部步数，只有入榜的慢调用才建详情面板。 */
   steps?: ProgressStepDetail[];
+  /** 收尾卡的思考摘要（无思考事件时不传）。 */
+  thinking?: ThinkingSummary;
   streaming?: boolean;
   printFrequencyMs?: number;
   printStep?: number;
@@ -130,8 +177,10 @@ export function buildCardKitCardJson(input: {
   const note = input.note ? normalizeNote(input.note) : undefined;
   // 只要有结构化步骤，就以它们为准。全部很快时也不能退回上一次流式预览。
   const progressElement = input.steps !== undefined
-    ? buildExecutionSummary(input.steps, input.status, body)
-    : buildProgressPanel(input.progressTitle, input.progress);
+    ? buildExecutionSummary(input.steps, input.status, body, input.thinking)
+    : input.thinking
+      ? buildThinkingSummaryPanel(input.status, body, input.thinking)
+      : buildProgressPanel(input.progressTitle, input.progress, input.progressExpanded === true);
   const elements: object[] = [];
   // 子 agent 横幅：必须在建卡时就留位，CardKit 只能按 element_id 更新已存在的元件
   const subagentElement = input.subagents === undefined

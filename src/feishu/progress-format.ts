@@ -8,6 +8,8 @@ export type ProgressStepDetail = {
   summary: string;
   args: string;
   output?: string;
+  /** 运行中的工具实时输出尾部；结束后清掉，只保留最终 output。 */
+  liveOutput?: string;
 };
 
 export const DEFAULT_COMMAND_CHARS = 200;
@@ -56,6 +58,7 @@ const PREFERRED_ARG_KEYS = [
 
 const MAX_ARGS_FULL = 800;
 export const MAX_OUTPUT_FULL = 1200;
+const MAX_LIVE_OUTPUT_CHARS = 1200;
 
 /** 群内默认可展开，先遮盖常见凭据再生成标题、裁剪明细。保留命令名、地址和错误原因。 */
 export function maskProgressSecrets(text: string): string {
@@ -73,6 +76,14 @@ export function clipMultiline(text: string, maxChars: number): string {
   if (clean.length <= maxChars) return clean;
   const head = clean.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, "");
   return `${head}\n… 已截断（原 ${clean.length} 字）`;
+}
+
+/** 运行中实时输出只保留最新尾部，避免长命令日志把卡片元件撑大。 */
+export function clipMultilineTail(text: string, maxChars = MAX_LIVE_OUTPUT_CHARS): string {
+  const clean = text.replace(/\r\n/g, "\n").replace(/[ \t]+$/gm, "").trim();
+  if (clean.length <= maxChars) return clean;
+  const tail = clean.slice(clean.length - maxChars).replace(/^\n+/, "");
+  return `… 已省略前 ${clean.length - tail.length} 字\n${tail}`;
 }
 
 /**

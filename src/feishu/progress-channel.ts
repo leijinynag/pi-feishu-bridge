@@ -3,7 +3,7 @@ import { debugLog } from "./debug.ts";
 import { CARD_REQUEST_TIMEOUT_MS, cardWriteResult, type CardWriteResult } from "./card-update-policy.ts";
 import { buildProgressPanel } from "./card-builder.ts";
 
-export type ProgressSnapshot = { title: string; body: string };
+export type ProgressSnapshot = { title: string; body: string; expanded?: boolean };
 
 export type ProgressChannelDeps = {
   baseUrl: () => string;
@@ -47,7 +47,11 @@ export class ProgressChannel {
     if (!this.source) return { title: "", body: "" };
     try {
       const snap = this.source();
-      return { title: snap?.title ?? "", body: snap?.body ?? "" };
+      return {
+        title: snap?.title ?? "",
+        body: snap?.body ?? "",
+        expanded: snap?.expanded === true,
+      };
     } catch (e) {
       debugLog("feishu.progress.source_error", {
         error: e instanceof Error ? e.message : String(e),
@@ -79,7 +83,7 @@ export class ProgressChannel {
 
   /** 只有第一条慢调用才在正文前插入。运行估时被实际耗时纠正时也要移除空面板。 */
   private async setPanel(cardId: string, snap: ProgressSnapshot): Promise<CardWriteResult> {
-    const panel = buildProgressPanel(snap.title, snap.body);
+    const panel = buildProgressPanel(snap.title, snap.body, snap.expanded === true);
     const method = panel ? "POST" : "DELETE";
     try {
       const token = await this.deps.getToken();
@@ -199,6 +203,11 @@ export class ElementTextChannel {
   confirm(content: string) {
     this.last = content;
     this.retryAt = 0;
+  }
+
+  /** 是否已经有内容成功写入过飞书（用于清空正文时决定要不要发占位空格）。 */
+  hasSent(): boolean {
+    return this.last !== null;
   }
 
   invalidate() {

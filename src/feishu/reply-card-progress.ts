@@ -3,7 +3,9 @@ import type { CardKitStream } from "./cardkit-stream.ts";
 import type { ReplyCardFinalStatus } from "./card-builder.ts";
 import { debugLog } from "./debug.ts";
 import { SubagentBanner } from "./subagent-banner.ts";
-import { ProgressTracker } from "./progress-note.ts";
+import { LiveViewport, type ThinkingSummary } from "./live-viewport.ts";
+import { isSlowCall, isWaitTool, ProgressTracker } from "./progress-note.ts";
+import type { ProgressSnapshot } from "./progress-channel.ts";
 
 /** 上下文用量压成 64.7k 这种短写法 */
 function formatTokens(tokens: number): string {
@@ -63,6 +65,8 @@ function extractMessageText(message: unknown): string {
 
 export class ReplyCardProgress {
   private readonly tracker = new ProgressTracker();
+  /** 运行中定高视窗：思考流、实时输出与工具前旁白；不改变收尾慢调用口径。 */
+  private readonly liveViewport = new LiveViewport();
   /** 正在跑的子 agent；横幅只在流式卡上有元件，静态卡不展示 */
   private readonly subagents = new SubagentBanner();
   /** 收尾后冻结：轮末还会来事件，不能再改清单，否则定格的执行记录会变 */
@@ -92,6 +96,36 @@ export class ReplyCardProgress {
 
   stepDetails() { return this.tracker.stepDetails(); }
 
+  /** 运行中的实时面板快照；没有思考/旁白/慢调用时保持空，不插空面板。 */
+  liveSnapshot(now = Date.now()): ProgressSnapshot {
+    const all = this.tracker.stepDetails(now);
+    const visible = all.filter((step) => isSlowCall(step.toolName, step.ms));
+    const totalSteps = all.filter((step) => !isWaitTool(step.toolName)).length;
+    const hasLiveActivity = this.liveViewport.hasActivity
+      || visible.some((step) => step.running || Boolean(step.liveOutput));
+    if (!hasLiveActivity) {
+      // 只有已完成的慢调用时沿用上游“最慢优先”的汇总口径，不改文案与顺序。
+      return this.tracker.preview();
+    }
+    return {
+      title: this.liveViewport.renderTitle(visible, now, totalSteps),
+      body: this.liveViewport.renderBody(visible, now),
+      expanded: true,
+    };
+  }
+
+  foldNarration(text: string) {
+    this.liveViewport.addNarration(text, this.tracker.size);
+  }
+
+  get foldedNarrationFallback(): string {
+    return this.liveViewport.foldedNarrationFallback;
+  }
+
+  finalThinkingSummary(now = Date.now()): ThinkingSummary | undefined {
+    return this.liveViewport.finalThinkingSummary(now);
+  }
+
   /** 由会话适配器注入：优先使用会话级子任务快照生成横幅（本地 tool 事件仍作兜底） */
   setSubagentStatusSource(source?: () => string) {
     this.subagentStatusSource = source;
@@ -107,7 +141,7 @@ export class ReplyCardProgress {
   }
 
   bind(cardkit: CardKitStream, isRunning: () => boolean) {
-    cardkit.setProgressSource(() => this.tracker.preview());
+    cardkit.setProgressSource(() => isRunning() ? this.liveSnapshot() : this.tracker.preview());
     // 停止、暂停等选择、正常收尾均不能把旧「执行中」定格在主卡上。
     cardkit.setSubagentsSource(() => isRunning() ? this.renderSubagentBanner() : "");
   }
@@ -130,21 +164,64 @@ export class ReplyCardProgress {
       isError?: boolean;
       durationMs?: number;
       message?: unknown;
+      assistantMessageEvent?: {
+        type?: string;
+        delta?: string;
+        contentIndex?: number;
+        partial?: { content?: Array<{ name?: unknown }> };
+      };
     };
     // 人数、最近活动和底部指标与慢调用筛选相互独立。
     this.trackSubagents(ev);
     this.captureMetrics(ev);
     if (this.trackerFrozen) return;
     const e = ev;
+    if (e.type === "message_update") {
+      const ame = e.assistantMessageEvent;
+      if (ame?.type === "thinking_start") {
+        this.liveViewport.onThinkingStart();
+        return;
+      }
+      if (ame?.type === "thinking_delta") {
+        if (typeof ame.delta === "string" && ame.delta) this.liveViewport.onThinkingDelta(ame.delta);
+        return;
+      }
+      if (ame?.type === "thinking_end") {
+        this.liveViewport.onThinkingEnd();
+        return;
+      }
+      if (ame?.type === "toolcall_start") {
+        const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
+        const rawName = idx >= 0 ? ame.partial?.content?.[idx]?.name : undefined;
+        const toolName = typeof rawName === "string" && rawName.trim() ? rawName.trim() : undefined;
+        this.liveViewport.onToolCallPreparing(toolName);
+        return;
+      }
+      if (ame?.type === "text_start") {
+        this.liveViewport.clearToolCallPreparing();
+        this.liveViewport.onThinkingEnd();
+        return;
+      }
+      return;
+    }
     if (e.type === "tool_execution_start") {
-      this.tracker.start(String(e.toolCallId ?? ""), String(e.toolName ?? "tool"), e.args);
+      const toolName = String(e.toolName ?? "tool");
+      this.liveViewport.clearToolCallPreparing();
+      this.liveViewport.onThinkingEnd();
+      this.tracker.start(String(e.toolCallId ?? ""), toolName, e.args);
       debugLog("feishu.progress.tool_start", {
         key: this.key,
         runId: this.runId,
         toolCallId: e.toolCallId,
-        toolName: e.toolName,
+        toolName,
         steps: this.tracker.size,
       });
+      return;
+    }
+    if (e.type === "tool_execution_update") {
+      const id = String(e.toolCallId ?? "");
+      const partial = extractToolResultText(e.partialResult);
+      if (id && partial) this.tracker.updateOutput(id, partial);
       return;
     }
     if (e.type === "tool_execution_end") {
@@ -256,6 +333,7 @@ export class ReplyCardProgress {
       });
     }
     this.trackerFrozen = true;
+    this.liveViewport.finish();
     // 完成即移除：收尾时横幅必须归零，否则定格的终态卡上会挂着“正在跑”
     this.subagents.clear();
   }

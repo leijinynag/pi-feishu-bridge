@@ -1,10 +1,11 @@
 /** 一轮回复的工具记录。只在卡片刷新时取快照，不按调用单独发消息。 */
 import {
-  clipMultiline, formatProgressBlock, formatProgressLine, formatToolArgsFull, maskProgressSecrets, MAX_OUTPUT_FULL, summarizeToolArgs,
+  clipMultiline, clipMultilineTail, formatProgressBlock, formatProgressLine, formatToolArgsFull,
+  maskProgressSecrets, MAX_OUTPUT_FULL, summarizeToolArgs,
   toolDetailLimit, type ProgressStepDetail,
 } from "./progress-format.ts";
 export {
-  clipMultiline, formatDuration, formatProgressBlock, formatProgressLine, formatToolArgsFull,
+  clipMultiline, clipMultilineTail, formatDuration, formatProgressBlock, formatProgressLine, formatToolArgsFull,
   inlineCode, summarizeToolArgs, toolDetailLimit, type ProgressStepDetail,
 } from "./progress-format.ts";
 
@@ -17,13 +18,17 @@ const WAIT_TOOLS = new Set([
   "subagent_wait", "subagent_spawn_budget", "contact_supervisor", "bg_wait",
 ]);
 
-function isSlow(toolName: string, ms: number): boolean {
-  return Number.isFinite(ms) && ms >= SLOW_MS && !WAIT_TOOLS.has(toolName);
+export function isWaitTool(toolName: string): boolean {
+  return WAIT_TOOLS.has(toolName);
+}
+
+export function isSlowCall(toolName: string, ms: number): boolean {
+  return Number.isFinite(ms) && ms >= SLOW_MS && !isWaitTool(toolName);
 }
 
 /** 流式、收尾、静态卡共用唯一筛选口径；同耗时保留原始开始顺序，不按输出大小排序。 */
 export function slowCallReport(all: readonly ProgressStepDetail[]) {
-  const slow = all.filter(s => isSlow(s.toolName, s.ms)).sort((a, b) => b.ms - a.ms);
+  const slow = all.filter(s => isSlowCall(s.toolName, s.ms)).sort((a, b) => b.ms - a.ms);
   const steps = slow.slice(0, MAX_SLOW_CALLS);
   const extra = slow.length > steps.length ? `（展示最慢 ${steps.length} 条）` : "";
   const count = slow.length ? ` · ${slow.length} 条慢调用${extra}` : "";
@@ -55,6 +60,7 @@ type Call = {
   pendingArgs?: unknown;
   args?: string;
   output?: string;
+  liveOutput?: string;
 };
 
 export class ProgressTracker {
@@ -77,15 +83,25 @@ export class ProgressTracker {
       ? durationMs : Math.max(0, now - call.startedAt);
     call.ok = ok;
     // 快调用只占一个计数位置。慢调用也不持有整篇文件、图片等原始参数。
-    const keep = isSlow(call.toolName, call.ms);
+    const keep = isSlowCall(call.toolName, call.ms);
     if (keep) call.args = formatToolArgsFull(call.pendingArgs, call.toolName);
     call.pendingArgs = undefined;
+    call.liveOutput = undefined;
     return keep;
+  }
+
+  /** 运行中增量输出：保留最新尾部，并遮住常见凭据；结束仍以 Pi 的最终 result 为准。 */
+  updateOutput(id: string, text: string): void {
+    const call = this.calls.get(id);
+    if (!call || call.ms !== undefined || !text) return;
+    const clipped = clipMultilineTail(maskProgressSecrets(text));
+    if (!clipped || clipped === call.liveOutput) return;
+    call.liveOutput = clipped;
   }
 
   attachOutput(id: string, text: string): void {
     const call = this.calls.get(id);
-    if (!call || !text || !isSlow(call.toolName, call.ms ?? 0)) return;
+    if (!call || !text || !isSlowCall(call.toolName, call.ms ?? 0)) return;
     call.output = clipMultiline(maskProgressSecrets(text), MAX_OUTPUT_FULL) || undefined;
   }
 
@@ -105,10 +121,11 @@ export class ProgressTracker {
   stepDetails(now = Date.now()): ProgressStepDetail[] {
     return Array.from(this.calls.values(), call => {
       const ms = call.ms ?? Math.max(0, now - call.startedAt);
-      const args = call.ms === undefined && isSlow(call.toolName, ms)
+      const args = call.ms === undefined && isSlowCall(call.toolName, ms)
         ? formatToolArgsFull(call.pendingArgs, call.toolName) : call.args ?? "";
       return {
         toolName: call.toolName, ms, args, output: call.output,
+        liveOutput: call.ms === undefined ? call.liveOutput : undefined,
         summary: summarizeToolArgs(args, toolDetailLimit(call.toolName)),
         ok: call.ok !== false, running: call.ms === undefined, aborted: call.aborted === true,
       };

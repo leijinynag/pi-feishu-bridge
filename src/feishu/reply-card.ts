@@ -12,6 +12,7 @@ import {
   type ReplyCardStatus,
 } from "./card-builder.ts";
 import { CardKitStream } from "./cardkit-stream.ts";
+import { LIVE_PROGRESS_REFRESH_MS } from "./card-update-policy.ts";
 import type { ReplyCardTarget } from "./reply-card-target.ts";
 import { ReplyCardProgress } from "./reply-card-progress.ts";
 export { extractSubagentResultInfo } from "./reply-card-progress.ts";
@@ -102,6 +103,9 @@ function sanitizeBody(raw: string): string {
   return cleaned ? `${cleaned}\n\n${notice}` : notice;
 }
 
+/** 提问类工具：调用前正文要留在原卡上供用户对照答题，不能折叠进过程视窗。 */
+const ASK_TOOL_NAMES = new Set(["feishu_ask", "ask_user_question"]);
+
 export class ReplyCard implements ReplyCardSink {
   readonly runId = randomUUID();
   private status: ReplyCardStatus = "running";
@@ -191,6 +195,7 @@ export class ReplyCard implements ReplyCardSink {
           printFrequencyMs: this.streamOpts.printFrequencyMs,
           printStep: this.streamOpts.printStep,
           pushIntervalMs: this.streamOpts.pushIntervalMs,
+          progressRefreshMs: LIVE_PROGRESS_REFRESH_MS,
           conversationKey: this.key,
           runId: this.runId,
           title: this.title,
@@ -253,7 +258,35 @@ export class ReplyCard implements ReplyCardSink {
   }
 
   updateFromEvent(event: unknown) {
+    this.foldPreToolNarration(event);
     this.progress.updateFromEvent(event);
+  }
+
+  /** 调用非提问工具前，把刚输出的过程旁白归入过程视窗，最终正文只留答复。 */
+  private foldPreToolNarration(event: unknown) {
+    if (this.status !== "running" || !event || typeof event !== "object") return;
+    const ev = event as {
+      type?: string;
+      toolName?: string;
+      assistantMessageEvent?: {
+        type?: string;
+        contentIndex?: number;
+        partial?: { content?: Array<{ name?: unknown }> };
+      };
+    };
+    let toolName: string | undefined;
+    if (ev.type === "tool_execution_start") {
+      toolName = typeof ev.toolName === "string" ? ev.toolName : undefined;
+    } else if (ev.type === "message_update" && ev.assistantMessageEvent?.type === "toolcall_start") {
+      const ame = ev.assistantMessageEvent;
+      const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
+      const rawName = idx >= 0 ? ame.partial?.content?.[idx]?.name : undefined;
+      if (typeof rawName === "string" && rawName.trim()) toolName = rawName.trim();
+    }
+    if (!toolName || ASK_TOOL_NAMES.has(toolName) || !this.body.trim()) return;
+    this.progress.foldNarration(this.body);
+    this.body = "";
+    this.cardkit?.resetContent();
   }
 
   append(delta: string) {
@@ -393,7 +426,13 @@ export class ReplyCard implements ReplyCardSink {
   }
 
   async completeWithAnswer(answer: string) {
-    this.ensureFinal(answer || "（无内容）");
+    const effective =
+      answer && answer !== "No response."
+        ? answer
+        : this.body.trim()
+          ? this.body
+          : this.progress.foldedNarrationFallback || answer || "（无内容）";
+    this.ensureFinal(effective);
     await this.finishFinal("done", undefined);
   }
 
@@ -440,16 +479,17 @@ export class ReplyCard implements ReplyCardSink {
     this.status = status;
     this.note = this.progress.withMetrics(note ?? defaultFinalNote(status));
     this.progress.freeze(status);
+    const thinking = this.progress.finalThinkingSummary();
 
     if (this.cardkit) {
       const mapped = status === "failed" ? "failed" : status === "stopped" ? "stopped" : "done";
       if (wasPaused) {
         // 暂停时就已经收过尾（streaming 已关），这里只需再刷一次 header/正文
-        await this.cardkit.updateFinal(mapped, this.note, this.progress.stepDetails());
+        await this.cardkit.updateFinal(mapped, this.note, this.progress.stepDetails(), thinking);
         return;
       }
       // 同一张 CardKit 卡上关闭流式并更新 header（回复/已停止/出错了）
-      await this.cardkit.close(this.body, mapped, this.note, this.progress.stepDetails());
+      await this.cardkit.close(this.body, mapped, this.note, this.progress.stepDetails(), thinking);
       return;
     }
 

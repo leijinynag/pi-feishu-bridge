@@ -12,6 +12,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "ignoreBotMessages",
   "reactEmoji",
   "language",
+  "userNameLookup",
   "streamingReply",
   "streamPrintFrequencyMs",
   "streamPrintStep",
@@ -30,6 +31,8 @@ export type RuntimeConfigView = {
   ignoreBotMessages?: boolean;
   reactEmoji?: string;
   language?: "zh" | "en";
+  /** 是否在 `[飞书提出人]` 里带发送者姓名（默认 true）；关掉不再调 contact/v3/users */
+  userNameLookup?: boolean;
   streamingReply?: boolean;
   streamPrintFrequencyMs?: number;
   streamPrintStep?: number;
@@ -104,7 +107,8 @@ export function parseRuntimeConfigValue(key: string, raw: string): ParseResult {
     }
     case "groupAlsoOnReply":
     case "ignoreBotMessages":
-    case "streamingReply": {
+    case "streamingReply":
+    case "userNameLookup": {
       const b = parseBoolStrict(text);
       if (b === undefined) return { ok: false, error: `${key} 请使用 true/false/1/0` };
       return { ok: true, value: b };
@@ -249,6 +253,7 @@ export function formatRuntimeConfig(cfg: RuntimeConfigView, overrides?: RuntimeO
     `ignoreBotMessages: ${cfg.ignoreBotMessages !== false}${mark("ignoreBotMessages")}`,
     `reactEmoji: ${cfg.reactEmoji || ""}${mark("reactEmoji")}`,
     `language: ${cfg.language || "zh"}${mark("language")}`,
+    `userNameLookup: ${cfg.userNameLookup !== false}${mark("userNameLookup")}`,
     `streamingReply: ${cfg.streamingReply !== false}${mark("streamingReply")}`,
     `streamPrintFrequencyMs: ${cfg.streamPrintFrequencyMs ?? ""}${mark("streamPrintFrequencyMs")}`,
     `streamPrintStep: ${cfg.streamPrintStep ?? ""}${mark("streamPrintStep")}`,

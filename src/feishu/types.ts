@@ -64,6 +64,13 @@ export type FeishuConfig = {
   parseInteractiveCards?: boolean;
   /** 用户回复/引用消息时展开 parent/root 正文（默认 true） */
   includeQuotedMessage?: boolean;
+  /**
+   * 是否在 prompt 的 `[飞书提出人]` 里带上发送者姓名（默认 true）。
+   *
+   * 关掉后不调通讯录接口（`contact/v3/users`），`[飞书提出人]` 只剩 open_id，
+   * 也不再消耗 `contact:user.base:readonly` 这一路权限；想彻底不给应用开通讯录权限就关它。
+   */
+  userNameLookup?: boolean;
   /** 引用消息并入 prompt 的最大字符数 */
   quotedMessageMaxChars?: number;
   /** 出站 API 最大重试次数（不含首次） */

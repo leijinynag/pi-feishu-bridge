@@ -7,7 +7,7 @@ import { dispatchPoolIntent } from "./pool-intent-dispatch.ts";
 import { loadConfig } from "./config.ts";
 import { conversationKey, buildPromptWithQuote, parseMessageInput, stripRerunMarker, topicRootOf } from "./messages.ts";
 import { buildPrompt } from "./message-prompt.ts";
-import { resolveUserName } from "./user-name.ts";
+import { resolveUserName, userNameLookupEnabled } from "./user-name.ts";
 import { resolveFeishuSessionName } from "./session-name.ts";
 import { ReplyCard, resolveCardTarget } from "./reply-card.ts";
 import type { FeishuBridgeStore } from "./bridge-store.ts";
@@ -206,7 +206,8 @@ export class FeishuMessageHandler {
 
       // 提出人姓名（可选增强）：查不到（缺 contact 字段权限 / 超时 / 网络）就降级回 open_id，
       // 绝不阻塞消息处理，也不抛错（见 user-name.ts 的口径）。
-      const senderName = await resolveUserName(msg.senderOpenId, cfg);
+      // `userNameLookup: false` 时连这一路接口都不打，直接用 open_id（2026-12 用户要求可关）。
+      const senderName = userNameLookupEnabled(cfg) ? await resolveUserName(msg.senderOpenId, cfg) : undefined;
       const basePrompt = buildPrompt(msg, text, fileSections, imageInputs, skippedImageCount, modelSupportsImage, downloadErrors, senderName);
       const prompt = buildPromptWithQuote(basePrompt, quoted);
       // 单卡：全程 header；流式参数来自 config/env

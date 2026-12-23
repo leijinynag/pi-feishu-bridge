@@ -2,12 +2,12 @@
  * 飞书用户姓名解析的回归（`[飞书提出人] ... name=张三`）。
  *
  * 关键口径：姓名只是增强，**任何失败都必须降级回 undefined**，绝不能让消息处理失败。
- * 用例编号 TC-BRIDGE-NAME-01..09。
+ * 用例编号 TC-BRIDGE-NAME-01..09、12..13（10/11 已被 requester-marker.test.ts 占用）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { resolveUserName, resetUserNameCache } from "../src/feishu/user-name.ts";
+import { resolveUserName, resetUserNameCache, userNameLookupEnabled } from "../src/feishu/user-name.ts";
 
 const CFG = { appId: "cli_test", appSecret: "secret_test", domain: "feishu" as const };
 
@@ -112,4 +112,23 @@ test("TC-BRIDGE-NAME-09 同一进程内 token 只取一次，可服务多个用�
   const tokenCalls = calls.filter((url) => url.includes("/auth/v3/tenant_access_token/internal"));
   assert.equal(tokenCalls.length, 1, "token 应缓存复用");
   assert.equal(calls.filter((url) => url.includes("/contact/v3/users")).length, 2);
+});
+
+test("TC-BRIDGE-NAME-12 userNameLookup=false 时开关判定为关，调用方因此不调通讯录接口", async () => {
+  // 关闭后 message-handler 直接跳过 resolveUserName，一个请求都不会发出
+  assert.equal(userNameLookupEnabled({ userNameLookup: false }), false);
+  // 开关默认开，只有显式 false 才关
+  assert.equal(userNameLookupEnabled(undefined), true);
+  assert.equal(userNameLookupEnabled({}), true);
+  assert.equal(userNameLookupEnabled({ userNameLookup: true }), true);
+});
+
+test("TC-BRIDGE-NAME-13 开关打开时照旧查姓名（防「关了之后连开都不灵」）", async () => {
+  resetUserNameCache();
+  const { fn, calls } = makeFetch(standardHandler({ code: 0, data: { user: { name: "李四" } } }));
+  const name = userNameLookupEnabled({ userNameLookup: true })
+    ? await resolveUserName("ou_on", CFG, { fetchImpl: fn })
+    : undefined;
+  assert.equal(name, "李四");
+  assert.equal(calls.filter((url) => url.includes("/contact/v3/users")).length, 1);
 });

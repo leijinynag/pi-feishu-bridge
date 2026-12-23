@@ -105,6 +105,7 @@ export const DEFAULT_CONFIG: Pick<
   | "autoStart"
   | "parseInteractiveCards"
   | "includeQuotedMessage"
+  | "userNameLookup"
   | "quotedMessageMaxChars"
   | "promptNotifySec"
   | "promptTimeoutSec"
@@ -141,6 +142,9 @@ export const DEFAULT_CONFIG: Pick<
   autoStart: true,
   parseInteractiveCards: true,
   includeQuotedMessage: true,
+  // 提出人姓名：默认开（缺通讯录字段权限时自动降级回 open_id，不影响消息处理）；
+  // 关掉就不再调 contact/v3/users
+  userNameLookup: true,
   quotedMessageMaxChars: 8000,
   promptNotifySec: 180,
   promptTimeoutSec: 0,
@@ -295,6 +299,7 @@ function applyRuntimeDefaults(cfg: FeishuConfig): FeishuConfig {
     ignoreBotMessages: cfg.ignoreBotMessages ?? DEFAULT_CONFIG.ignoreBotMessages,
     parseInteractiveCards: cfg.parseInteractiveCards ?? DEFAULT_CONFIG.parseInteractiveCards,
     includeQuotedMessage: cfg.includeQuotedMessage ?? DEFAULT_CONFIG.includeQuotedMessage,
+    userNameLookup: cfg.userNameLookup ?? DEFAULT_CONFIG.userNameLookup,
     quotedMessageMaxChars: cfg.quotedMessageMaxChars ?? DEFAULT_CONFIG.quotedMessageMaxChars,
     promptNotifySec: numberOr(cfg.promptNotifySec, DEFAULT_CONFIG.promptNotifySec!),
     promptTimeoutSec: numberOr(cfg.promptTimeoutSec, DEFAULT_CONFIG.promptTimeoutSec!),
@@ -359,6 +364,7 @@ export function loadBaseConfig(): FeishuConfig | undefined {
       autoStart: env("AUTO_START") ? env("AUTO_START") !== "0" : DEFAULT_CONFIG.autoStart,
       parseInteractiveCards: parseBool(env("PARSE_INTERACTIVE_CARDS"), DEFAULT_CONFIG.parseInteractiveCards!),
       includeQuotedMessage: parseBool(env("INCLUDE_QUOTED_MESSAGE"), DEFAULT_CONFIG.includeQuotedMessage!),
+      userNameLookup: parseBool(env("USER_NAME_LOOKUP"), DEFAULT_CONFIG.userNameLookup!),
       quotedMessageMaxChars: parsePositiveInt(env("QUOTED_MESSAGE_MAX_CHARS"), DEFAULT_CONFIG.quotedMessageMaxChars!),
       promptNotifySec: parseEnvSeconds(env("PROMPT_NOTIFY_SEC")) ?? DEFAULT_CONFIG.promptNotifySec!,
       promptTimeoutSec: parseEnvSeconds(env("PROMPT_TIMEOUT_SEC")) ?? DEFAULT_CONFIG.promptTimeoutSec!,
@@ -411,6 +417,8 @@ export function loadBaseConfig(): FeishuConfig | undefined {
     autoStart: cfg.autoStart ?? DEFAULT_CONFIG.autoStart,
     parseInteractiveCards: cfg.parseInteractiveCards,
     includeQuotedMessage: cfg.includeQuotedMessage,
+    // 入参是显式字段白名单：这里不搬一次，config.pi.json 里写了 user_name 开关也会被静默丢弃
+    userNameLookup: cfg.userNameLookup,
     quotedMessageMaxChars: cfg.quotedMessageMaxChars,
     promptNotifySec: numberOr(cfg.promptNotifySec, DEFAULT_CONFIG.promptNotifySec!),
     promptTimeoutSec: numberOr(cfg.promptTimeoutSec, DEFAULT_CONFIG.promptTimeoutSec!),

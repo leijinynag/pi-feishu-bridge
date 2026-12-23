@@ -415,6 +415,7 @@ open.feishu.cn 官方文档 + `@larksuiteoapi/node-sdk` typed `vc.bot.*` + 一�
 | `FEISHU_PROMPT_TIMEOUT_SEC` | 任务硬超时秒数，超时后中止任务并报失败，默认 `0`（不设硬超时） |
 | `FEISHU_PARSE_INTERACTIVE_CARDS` | 是否把 interactive 卡片转为 Pi 可读文字，默认 `true` |
 | `FEISHU_INCLUDE_QUOTED_MESSAGE` | 回复/引用消息时是否带入原消息内容，默认 `true` |
+| `FEISHU_USER_NAME_LOOKUP` | 是否在 `[飞书提出人]` 里带上发送者姓名（每会话首次收消息时查通讯录），默认 `true`；设为 `0` 后不再调 `contact/v3/users`，也不再需要通讯录字段权限 |
 | `FEISHU_QUOTED_MESSAGE_MAX_CHARS` | 引用消息最多带入的字符数，默认 `8000` |
 | `FEISHU_SEND_MAX_RETRIES` | 飞书接口临时失败时的重试次数，默认 `2` |
 | `FEISHU_CHAT_MODE_TTL_MS` | 群类型（普通群 / 话题群）正向缓存时长（毫秒），默认 `300000`（5 分钟）；群形态变更最多等这么久自动生效，调大可省接口调用 |

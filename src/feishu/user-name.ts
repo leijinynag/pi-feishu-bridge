@@ -13,8 +13,7 @@
 import { debugLog } from "./debug.ts";
 import type { Domain } from "./types.ts";
 
-/** 姓名缓存有效期：6 小时（改昵称不会立刻生效，但不必每条消息都打接口） */
-const NAME_TTL_MS = 6 * 60 * 60 * 1000;
+/** 姓名缓存有效期：6 小时（改昵称不会立刻生效，但不必每条消息都打接口） */const NAME_TTL_MS = 6 * 60 * 60 * 1000;
 /** 查不到时的短缓存：10 分钟（没开权限时不要每条消息都白打一次） */
 const MISS_TTL_MS = 10 * 60 * 1000;
 /** 单次查询超时：查名字绝不能拖慢消息处理 */
@@ -64,6 +63,16 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * 姓名查询开关（`userNameLookup`，默认开）。
+ *
+ * 关掉后调用方不再调 `resolveUserName`：`[飞书提出人]` 只留 open_id，
+ * 也就完全不碰 `contact/v3/users`，不需要通讯录字段权限。
+ */
+export function userNameLookupEnabled(cfg: { userNameLookup?: boolean } | undefined): boolean {
+  return cfg?.userNameLookup !== false;
 }
 
 /**

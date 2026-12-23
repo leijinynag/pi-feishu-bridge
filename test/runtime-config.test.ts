@@ -121,3 +121,25 @@ test("formatRuntimeConfig shows effective values", () => {
   assert.doesNotMatch(text, /appSecret/);
 });
 
+
+test("userNameLookup 可热改：parse 布尔口径 + format 展示 (override)", () => {
+  assert.deepEqual(parseRuntimeConfigValue("userNameLookup", "0"), { ok: true, value: false });
+  assert.deepEqual(parseRuntimeConfigValue("userNameLookup", "false"), { ok: true, value: false });
+  assert.deepEqual(parseRuntimeConfigValue("userNameLookup", "1"), { ok: true, value: true });
+  assert.equal(parseRuntimeConfigValue("userNameLookup", "maybe").ok, false);
+
+  // 默认开：未配置时展示 true，显式 false 才展示 false
+  assert.match(formatRuntimeConfig(baseCfg()), /userNameLookup:\s*true/);
+  assert.match(formatRuntimeConfig(baseCfg({ userNameLookup: false })), /userNameLookup:\s*false/);
+  assert.match(
+    formatRuntimeConfig(baseCfg({ userNameLookup: false }), { userNameLookup: false }),
+    /userNameLookup:\s*false \(override\)/,
+  );
+});
+
+test("userNameLookup 写进 overrides 后能应用到配置上", () => {
+  const next = applyRuntimeOverrides(baseCfg({ userNameLookup: true }), { userNameLookup: false });
+  assert.equal((next as { userNameLookup?: boolean }).userNameLookup, false);
+  // 白名单里必须有它，否则 /config 改不动、config.pi.json 里写了也会被静默忽略
+  assert.ok(RUNTIME_CONFIG_KEYS.includes("userNameLookup"));
+});

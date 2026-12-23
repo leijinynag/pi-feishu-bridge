@@ -16,7 +16,7 @@ import { ExternalCardController, type ExternalCardOpener } from "../../feishu/ex
 import { FEISHU_SYSTEM_PROMPT_APPEND } from "./feishu-system-prompt.ts";
 import type { FeishuState } from "../../feishu/types.ts";
 import type { FeishuUiNotifyPayload } from "../../feishu/ui-notify.ts";
-import { ensureWorkspaceExists } from "../../feishu/workspace.ts";
+import { ensureWorkspaceExists, resolveWorkspacePathOrFallback } from "../../feishu/workspace.ts";
 import { createFeishuUiContext } from "./feishu-ui-context.ts";
 import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
@@ -182,8 +182,25 @@ export abstract class PiSessionHost extends PiSessionTools {
     return this.sessionBuses.get(key)?.mcpStatus();
   }
 
+  /**
+   * 会话工作区。存的是绝对路径（`/workspace` 或恢复历史会话时的 cwd）。
+   *
+   * 目录已经不在了（特性分支 worktree 被清理、需求目录搬家）时以主工作区为准：
+   * 清掉失效绑定并回落到 daemon 默认 cwd，否则 `createSession` 会直接抛「工作区不存在」。
+   * 用户随时可以再发 `/workspace <新路径>` 指回去。
+   */
   getWorkspace(key: string) {
-    return this.state.workspaces?.[key] || this.cwd;
+    const stored = this.state.workspaces?.[key];
+    const { path, stale } = resolveWorkspacePathOrFallback(stored, this.cwd);
+    if (!stale) return path;
+    delete this.state.workspaces![key];
+    try {
+      writeJson(STATE_PATH, this.state);
+    } catch {
+      // 落盘失败不影响本次回落，下次进来再试
+    }
+    debugLog("feishu.workspace.stale_fallback", { key, missing: stored, fallback: path });
+    return path;
   }
 
   async getAvailableModels(): Promise<RuntimeModel[]> {

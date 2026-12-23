@@ -6,11 +6,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import {
   needRuntimeStatePath,
   readNeedRuntimeState,
   readNoticedStagesState,
+  resetMainRootCacheForTests,
   setNeedAnnouncedStage,
   setNeedAvatarStage,
   setNeedGroupError,
@@ -68,6 +71,67 @@ test("旧 manifest 字段可被一次性回退读取，写入本地状态后不�
     writeFileSync(join(dir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     assert.equal(readNeedRuntimeState(dir).announced_stage, "测试中");
   } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+/** 建一个「主工作区 + 特性分支 worktree」的真实 git 环境 */
+function makeWorktreeFixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-state-wt-")));
+  const mainRoot = join(root, "repo");
+  mkdirSync(mainRoot, { recursive: true });
+  const gitc = (args: string[]) =>
+    execFileSync(
+      "git",
+      ["-C", mainRoot, "-c", "user.email=t@example.com", "-c", "user.name=t", ...args],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    );
+  gitc(["init", "-q"]);
+  gitc(["commit", "-q", "--allow-empty", "-m", "init"]);
+  const wtRoot = join(root, "repo-dev");
+  gitc(["worktree", "add", "-q", "-b", "dev/r-test", wtRoot]);
+  return { root, mainRoot, wtRoot, gitc };
+}
+
+test("TC-BRIDGE-STATE-01 特性 worktree 与主工作区共用同一份状态文件（以 main 为准）", () => {
+  const { root, mainRoot, wtRoot, gitc } = makeWorktreeFixture();
+  try {
+    const rel = ["知识库", "需求池", "开发中", "R-WT"];
+    const mainNeed = join(mainRoot, ...rel);
+    const wtNeed = join(wtRoot, ...rel);
+    mkdirSync(mainNeed, { recursive: true });
+    mkdirSync(wtNeed, { recursive: true });
+    resetMainRootCacheForTests();
+
+    const expected = join(mainRoot, ".pi", "feishu", "need-runtime-state.json");
+    assert.equal(needRuntimeStatePath(wtNeed), expected, "worktree 里的需求也要落到主工作区");
+    assert.equal(needRuntimeStatePath(mainNeed), expected);
+
+    // 从 worktree 推进阶段写的标记，主工作区能直接读到（不会重复播报/重复 @）
+    setNeedAnnouncedStage(wtNeed, "开发中");
+    assert.equal(readNeedRuntimeState(mainNeed).announced_stage, "开发中");
+    setNeedAnnouncedStage(mainNeed, "测试中");
+    assert.equal(readNeedRuntimeState(wtNeed).announced_stage, "测试中");
+  } finally {
+    resetMainRootCacheForTests();
+    try {
+      gitc(["worktree", "remove", "--force", join(root, "repo-dev")]);
+    } catch {
+      // 清理失败不影响断言结果
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("TC-BRIDGE-STATE-02 非 git 目录仍落就近工作区（单测/普通目录行为不变）", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-state-plain-"));
+  try {
+    const dir = join(cwd, "知识库", "需求池", "开发中", "R-PLAIN");
+    mkdirSync(dir, { recursive: true });
+    resetMainRootCacheForTests();
+    assert.equal(needRuntimeStatePath(dir), join(cwd, ".pi", "feishu", "need-runtime-state.json"));
+  } finally {
+    resetMainRootCacheForTests();
     rmSync(cwd, { recursive: true, force: true });
   }
 });

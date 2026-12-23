@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { debugLog } from "./debug.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 import { GROUP_STAGES, type GroupStage } from "./group-stage.ts";
 import { STAGE_OWNER } from "./requirement-pool.ts";
 import { readNeedRuntimeState, setNeedAnnouncedStage } from "./need-runtime-state.ts";
@@ -180,7 +181,7 @@ export async function syncStageAnnouncements(
   transport: FeishuTransport,
   cwd: string,
 ): Promise<{ announced: number; failed: number }> {
-  const poolRoot = join(cwd, "知识库", "需求池");
+  const poolRoot = poolRootForCwd(cwd) ?? join(cwd, "知识库", "需求池");
   if (!existsSync(poolRoot)) return { announced: 0, failed: 0 };
   const pending = planAnnouncements(collectAnnouncementItems(poolRoot));
   if (pending.length === 0) return { announced: 0, failed: 0 };

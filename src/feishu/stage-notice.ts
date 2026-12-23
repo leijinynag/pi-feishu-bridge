@@ -12,6 +12,7 @@
 import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import { findNeedBrief } from "./requirement-pool.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 import { markStageNoticedState, readNoticedStagesState } from "./need-runtime-state.ts";
 import { readStageOwners, stageBinding } from "./stage-owners.ts";
 import { formatMentions } from "./stage-announcement.ts";
@@ -112,7 +113,7 @@ export function planStageNotice(input: {
   stage: NoticeStage;
   note?: string;
 }): StageNoticePlan {
-  const poolRoot = join(input.cwd, "知识库", "需求池");
+  const poolRoot = poolRootForCwd(input.cwd) ?? join(input.cwd, "知识库", "需求池");
   const brief = findNeedBrief(poolRoot, input.needId);
   if (!brief) return { ok: false, reason: `没有找到需求 ${input.needId}（知识库/需求池下没有这个目录）` };
   if (!brief.groupChatId) {

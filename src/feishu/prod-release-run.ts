@@ -17,6 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileS
 import { join, resolve } from "node:path";
 import { completeCollection, formatCompleteCollectionReply } from "./collection-complete.ts";
 import { debugLog } from "./debug.ts";
+import { mainRepoRootForPool } from "./pool-workspace.ts";
 import type { ProdReleasePlan, ReleaseTarget } from "./prod-release-plan.ts";
 import type { FeishuTransport } from "./transport.ts";
 
@@ -282,5 +283,5 @@ export async function runProdRelease(input: RunProdReleaseInput): Promise<ProdRe
 
 /** 仓库根（供调用方在没拿到 plan 时定位状态目录） */
 export function repoRootOfPool(poolRoot: string): string {
-  return resolve(poolRoot, "..", "..");
+  return mainRepoRootForPool(poolRoot) ?? resolve(poolRoot, "..", "..");
 }

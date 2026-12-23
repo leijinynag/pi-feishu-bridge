@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { findCollection } from "./collections.ts";
 import { collectionBlockers, collectionTasks, type ReleaseTask } from "./release-tasks.ts";
 import { poolRootOf } from "./requirement-pool.ts";
+import { mainRepoRootForPool } from "./pool-workspace.ts";
 
 /** 段名 → 要执行的发版目标（`END_TO_RELEASE_TARGETS` 的超集，改这里必须同时核 `prod_release_lib.py:24`） */
 export const PROD_RELEASE_END_MAP: Record<string, string[]> = {
@@ -246,7 +247,7 @@ export function buildProdReleasePlan(input: BuildPlanInput): ProdReleasePlan {
   const now = input.now ?? new Date();
   const git = input.git ?? defaultGit;
   const poolRoot = poolRootOf(input.cwd) ?? "";
-  const repoRoot = poolRoot ? resolve(poolRoot, "..", "..") : "";
+  const repoRoot = poolRoot ? (mainRepoRootForPool(poolRoot) ?? resolve(poolRoot, "..", "..")) : "";
   const base: ProdReleasePlan = {
     ok: false,
     collection: input.collection,

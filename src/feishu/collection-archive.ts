@@ -13,6 +13,7 @@ import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { debugLog } from "./debug.ts";
+import { mainRepoRootForPool } from "./pool-workspace.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -51,7 +52,7 @@ export async function archiveCollectionMembers(input: {
   const needIds = input.needIds.filter((id) => id.trim().length > 0);
   if (needIds.length === 0) return { ok: true, archived, failed };
 
-  const repoRoot = input.repoRoot ?? resolve(input.poolRoot, "..", "..");
+  const repoRoot = input.repoRoot ?? mainRepoRootForPool(input.poolRoot) ?? resolve(input.poolRoot, "..", "..");
   const scriptPath = input.scriptPath ?? join(repoRoot, "scripts", "deploy", "prod_release_notify.py");
   if (!existsSync(scriptPath)) {
     return {

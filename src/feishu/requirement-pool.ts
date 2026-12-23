@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { writeFileAtomic } from "./atomic.ts";
 import type { ArgFormKind } from "./arg-forms.ts";
 import { debugLog } from "./debug.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 import { replaceNeedRuntimeState } from "./need-runtime-state.ts";
 import { migrateCollections } from "./collection-migrate.ts";
 import { clearPoolDraft, readPoolDraft } from "./pool-draft.ts";
@@ -1598,7 +1599,8 @@ export function runPoolCommand(
 
 /** 供上层拼装「池子根目录」用（桥接 handler 需要拿到 root 才能继续建群等动作） */
 export function poolRootOf(cwd: string): string | undefined {
-  return join(cwd, ...REQUIREMENT_POOL_SEGMENTS);
+  // 主工作区只读：需求池数据统一走专属 pool worktree（见 pool-workspace.ts）
+  return poolRootForCwd(cwd);
 }
 
 /** 需求简报：建群要用到需求名与需求原文（取 01-需求.md 正文） */

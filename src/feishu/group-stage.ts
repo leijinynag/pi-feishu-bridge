@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync,
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debugLog } from "./debug.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 import { readNeedRuntimeState, setNeedAvatarStage } from "./need-runtime-state.ts";
 import type { FeishuTransport } from "./transport.ts";
 
@@ -289,7 +290,7 @@ export async function syncGroupStageAvatars(
   transport: FeishuTransport,
   cwd: string,
 ): Promise<{ updated: number; failed: number }> {
-  const poolRoot = join(cwd, "知识库", "需求池");
+  const poolRoot = poolRootForCwd(cwd) ?? join(cwd, "知识库", "需求池");
   if (!existsSync(poolRoot)) return { updated: 0, failed: 0 };
   const items = collectAvatarSyncItems(poolRoot);
   if (items.length === 0) return { updated: 0, failed: 0 };

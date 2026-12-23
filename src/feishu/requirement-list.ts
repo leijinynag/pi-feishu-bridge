@@ -13,6 +13,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { debugLog } from "./debug.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 
 /** 进行中需求的阶段目录，**顺序即新旧**（靠后 = 更新），去重时靠后者胜出 */
 export const REQUIREMENT_STATUS_DIRS = ["分析中", "开发中", "测试中", "待发布"] as const;
@@ -97,11 +98,13 @@ export function parseRequirementListCommand(text: string): RequirementListComman
 export function resolvePoolRoot(
   cwd: string,
 ): { ok: boolean; root?: string; message?: string } {
-  const root = join(cwd, ...REQUIREMENT_POOL_SEGMENTS);
-  try {
-    if (statSync(root).isDirectory()) return { ok: true, root };
-  } catch {
-    // 目录不存在走下面的统一文案
+  const root = poolRootForCwd(cwd);
+  if (root) {
+    try {
+      if (statSync(root).isDirectory()) return { ok: true, root };
+    } catch {
+      // 目录不存在走下面的统一文案
+    }
   }
   return {
     ok: false,

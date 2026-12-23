@@ -18,6 +18,7 @@ import { syncGroupStageAvatars, watchStageChanges } from "./group-stage.ts";
 import { syncStageAnnouncements } from "./stage-announcement.ts";
 import { pruneExpiredDraft } from "./pool-draft.ts";
 import { autoSyncSlashCommands } from "./slash-commands.ts";
+import { poolRootForCwd } from "./pool-workspace.ts";
 import type { WsConnectionStatus } from "./ws-status.ts";
 
 const TEXT_CHUNK_MAX_BYTES = 120 * 1024;
@@ -435,7 +436,8 @@ export class FeishuTransport {
     // 阶段推进（kb_need_advance）发生在 Pi 侧，桥接拿不到事件；5 分钟轮询最多迟到 5 分钟。
     // 2026-12-20 用户反馈「流转到测试中 群聊头像没改」：除了轮询兜底，再监听需求池目录，
     // 阶段真的变了（快照变化）立刻跑同一班车。watch 失败只记日志，轮询兜底不变。
-    this.groupStageWatchOff = watchStageChanges(join(process.cwd(), "知识库", "需求池"), tick);
+    const watchRoot = poolRootForCwd(process.cwd()) ?? join(process.cwd(), "知识库", "需求池");
+    this.groupStageWatchOff = watchStageChanges(watchRoot, tick);
   }
 
   isRunning() {

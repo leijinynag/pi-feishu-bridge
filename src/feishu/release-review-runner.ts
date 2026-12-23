@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { debugLog } from "./debug.ts";
+import { mainRepoRootForPool } from "./pool-workspace.ts";
 import { buildReviewSummaryText } from "./dev-notify.ts";
 import { buildReviewMarkdown, reviewMarkdownFileName } from "./dev-notify-file.ts";
 import type { ReplyCard } from "./reply-card.ts";
@@ -64,6 +65,8 @@ export const REVIEW_STALE_MS = 15 * 60 * 1000;
 
 /** 池根 → 工作区根（`<cwd>/知识库/需求池` 去掉两层），用于断言会话读的是同一个仓 */
 function workspaceOf(poolRoot: string): string | undefined {
+  const mainRoot = mainRepoRootForPool(poolRoot);
+  if (mainRoot) return mainRoot;
   const parts = poolRoot.split(/[\\/]+/).filter(Boolean);
   if (parts.length < 3) return undefined;
   return poolRoot.replace(/[\\/]知识库[\\/]需求池[\\/]?$/, "");

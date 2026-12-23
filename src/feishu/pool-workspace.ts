@@ -8,6 +8,11 @@
  *
  * 数据仍在 git 里：面板立即读写 pool worktree；合回 main 后需求会话也能在最新主线看到。
  * 运行态状态（头像缓存、幂等标记）仍然落在各自工作区的 .pi/feishu 下，不进版本库。
+ *
+ * 2026-12-23 补：每轮同步先 `alignPoolBranchWithMain` 把 pool 分支对齐到 `origin/main`。
+ * 旧实现只有 `publishPoolChanges`（有本地池提交时）才顺手 merge origin/main，没人动面板时
+ * pool 分支会一直停在创建时的旧主线 —— Pi 侧推进阶段（kb_need_advance 合入 main）不会经过
+ * 桥接写池，头像同步/阶段播报就都读不到新需求（反馈：「部署测试服完成后群头像没从开发中变测试中」）。
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync } from "node:fs";
@@ -305,11 +310,40 @@ export function publishPoolChanges(info: PoolWorkspace): { ok: boolean; error?: 
   return { ok: true };
 }
 
+/**
+ * 把 pool 分支对齐到主线 `origin/main`（主线 ref 由主线集成流程 fetch 更新）。
+ * 能快进就快进；pool 上已有本地池提交（面板写入）时退回 rebase，冲突则 abort 留给人工，
+ * 不丢本地提交（下次再试）。返回动作供日志与单测断言。
+ */
+export function alignPoolBranchWithMain(info: PoolWorkspace): {
+  ok: boolean;
+  action?: "ff" | "rebase";
+  error?: string;
+} {
+  const exists = git(info.workspace, ["rev-parse", "--verify", "--quiet", "origin/main"], 5000);
+  if (!exists.ok) return { ok: true };
+  const contained = git(info.workspace, ["merge-base", "--is-ancestor", "origin/main", "HEAD"], 5000);
+  if (contained.ok) return { ok: true };
+  const ff = git(info.workspace, ["merge", "--ff-only", "origin/main"], 30_000);
+  if (ff.ok) return { ok: true, action: "ff" };
+  const rebased = git(info.workspace, ["rebase", "origin/main"], 30_000);
+  if (rebased.ok) return { ok: true, action: "rebase" };
+  git(info.workspace, ["rebase", "--abort"], 10_000);
+  return { ok: false, error: rebased.out };
+}
+
 function syncOne(info: PoolWorkspace): void {
   const committed = commitPoolChanges(info);
   if (!committed.ok) {
     debugLog("feishu.pool.commit_failed", { workspace: info.workspace, error: committed.error });
     return;
+  }
+  // 主线可能早已把需求推进到新阶段（Pi 侧合入 main）；不对齐就永远读的是旧池
+  const aligned = alignPoolBranchWithMain(info);
+  if (!aligned.ok) {
+    debugLog("feishu.pool.align_failed", { workspace: info.workspace, error: aligned.error });
+  } else if (aligned.action) {
+    debugLog("feishu.pool.aligned", { workspace: info.workspace, action: aligned.action });
   }
   const ahead = git(info.workspace, ["rev-list", "--count", "origin/main..HEAD"], 5000);
   if (!ahead.ok || Number(ahead.out || "0") <= 0) return;

@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { poolRootOf } from "../src/feishu/requirement-pool.ts";
 import {
+  alignPoolBranchWithMain,
   commitPoolChanges,
   publishPoolChanges,
   mainRepoRootForPool,
@@ -172,4 +173,98 @@ esac
   } finally {
     process.env.PATH = oldPath;
   }
+});
+
+test("主线推进阶段后 alignPoolBranchWithMain 让 pool 分支跟上（无本地池提交）", () => {
+  const root = makeTempDir();
+  const origin = join(root, "origin.git");
+  const main = join(root, "repo");
+  mkdirSync(join(main, "知识库", "需求池", "开发中"), { recursive: true });
+  writeFileSync(join(main, "知识库", "需求池", "池说明.md"), "初始\n", "utf8");
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", origin], { stdio: "ignore" });
+  execFileSync("git", ["init", "--initial-branch=main", main], { stdio: "ignore" });
+  gitIn(main, "config", "user.email", "test@example.com");
+  gitIn(main, "config", "user.name", "Test");
+  gitIn(main, "add", ".");
+  gitIn(main, "commit", "-m", "init");
+  gitIn(main, "remote", "add", "origin", origin);
+  gitIn(main, "push", "-u", "origin", "main");
+  gitIn(main, "fetch", "origin", "--quiet");
+
+  delete process.env.FEISHU_POOL_WORKSPACE;
+  process.env.FEISHU_POOL_AUTOSYNC = "0";
+  resetPoolWorkspaceForTests();
+  const poolRoot = poolRootForCwd(main)!;
+  const workspace = poolWorkspacePathFor(main);
+  const info = { mainRoot: main, workspace, poolRoot };
+
+  // 模拟 Pi 侧推进阶段：需求目录挪到测试中并合入主线（不经过桥接写池）
+  mkdirSync(join(main, "知识库", "需求池", "测试中", "R-20261223-新需求"), { recursive: true });
+  writeFileSync(
+    join(main, "知识库", "需求池", "测试中", "R-20261223-新需求", "manifest.json"),
+    "{\n  \"stage\": \"测试中\"\n}\n",
+    "utf8",
+  );
+  gitIn(main, "add", ".");
+  gitIn(main, "commit", "-m", "docs(req): 推进新需求至测试中");
+  gitIn(main, "push", "origin", "main");
+  gitIn(main, "fetch", "origin", "--quiet");
+  assert.equal(existsSync(join(poolRoot, "测试中", "R-20261223-新需求")), false);
+
+  const ff = alignPoolBranchWithMain(info);
+  assert.equal(ff.ok, true, ff.error);
+  assert.equal(ff.action, "ff");
+  assert.equal(existsSync(join(poolRoot, "测试中", "R-20261223-新需求", "manifest.json")), true);
+  assert.equal(gitIn(workspace, "status", "--porcelain"), "");
+
+  // 已经对齐后再次调用是幂等的（不重复动作）
+  const again = alignPoolBranchWithMain(info);
+  assert.equal(again.ok, true);
+  assert.equal(again.action, undefined);
+});
+
+test("pool 有本地池提交时 alignPoolBranchWithMain 走 rebase 跟上主线", () => {
+  const root = makeTempDir();
+  const origin = join(root, "origin.git");
+  const main = join(root, "repo");
+  mkdirSync(join(main, "知识库", "需求池"), { recursive: true });
+  writeFileSync(join(main, "知识库", "需求池", "池说明.md"), "初始\n", "utf8");
+  execFileSync("git", ["init", "--bare", "--initial-branch=main", origin], { stdio: "ignore" });
+  execFileSync("git", ["init", "--initial-branch=main", main], { stdio: "ignore" });
+  gitIn(main, "config", "user.email", "test@example.com");
+  gitIn(main, "config", "user.name", "Test");
+  gitIn(main, "add", ".");
+  gitIn(main, "commit", "-m", "init");
+  gitIn(main, "remote", "add", "origin", origin);
+  gitIn(main, "push", "-u", "origin", "main");
+  gitIn(main, "fetch", "origin", "--quiet");
+
+  delete process.env.FEISHU_POOL_WORKSPACE;
+  process.env.FEISHU_POOL_AUTOSYNC = "0";
+  resetPoolWorkspaceForTests();
+  const poolRoot = poolRootForCwd(main)!;
+  const workspace = poolWorkspacePathFor(main);
+  const info = { mainRoot: main, workspace, poolRoot };
+
+  // pool 上有本地面板写入（未推送的池提交）
+  writeFileSync(join(poolRoot, "面板新任务.md"), "面板\n", "utf8");
+  assert.equal(commitPoolChanges(info).committed, true);
+  // 同时主线推进了新需求（另一个目录，避免文本冲突）
+  mkdirSync(join(main, "知识库", "需求池", "测试中", "R-20261223-主线新需求"), { recursive: true });
+  writeFileSync(
+    join(main, "知识库", "需求池", "测试中", "R-20261223-主线新需求", "manifest.json"),
+    "{}",
+    "utf8",
+  );
+  gitIn(main, "add", ".");
+  gitIn(main, "commit", "-m", "docs(req): 主线推进新需求");
+  gitIn(main, "push", "origin", "main");
+  gitIn(main, "fetch", "origin", "--quiet");
+
+  const rebased = alignPoolBranchWithMain(info);
+  assert.equal(rebased.ok, true, rebased.error);
+  assert.equal(rebased.action, "rebase");
+  assert.equal(existsSync(join(poolRoot, "面板新任务.md")), true);
+  assert.equal(existsSync(join(poolRoot, "测试中", "R-20261223-主线新需求")), true);
+  assert.equal(gitIn(workspace, "status", "--porcelain"), "");
 });

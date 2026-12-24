@@ -14,7 +14,7 @@ import { sendLocalImage } from "./image-send.ts";
 import { sendLocalFile, uploadFile } from "./file-send.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { syncGroupStageAvatars, watchStageChanges } from "./group-stage.ts";
+import { watchStageChanges } from "./group-stage.ts";
 import { syncStageAnnouncements } from "./stage-announcement.ts";
 import { pruneExpiredDraft } from "./pool-draft.ts";
 import { autoSyncSlashCommands } from "./slash-commands.ts";
@@ -99,7 +99,7 @@ export class FeishuTransport {
   private stageSyncStarted = false;
   /** 需求池阶段监听的关闭函数（阶段变了立即同步，不再有周期轮询） */
   private groupStageWatchOff: (() => void) | undefined;
-  /** 群头像/播报同一班车的防重入：上一轮未完时下一轮置 pending，跑完再补一轮 */
+  /** 阶段播报同一班车的防重入：上一轮未完时下一轮置 pending，跑完再补一轮 */
   private groupAvatarTickBusy = false;
   private groupAvatarTickAgain = false;
   /** 本 bot 发出的消息 id，用于 alsoOnReply 判定 parent/root */
@@ -273,8 +273,7 @@ export class FeishuTransport {
     // 后台执行、失败静默降级（缺 application:app_slash_command:write 权限时只记日志）。
     autoSyncSlashCommands(this.sdkClient, this.config);
 
-    // 群头像同步：启动 60 秒后跑第一轮，之后每 5 分钟一轮。
-    // 放在这里而不是 Pi 侧，是因为换头像要飞书 API；Pi 侧推进阶段只改磁盘，下一轮自然跟上。
+    // 阶段同步（状态播报）：启动 60 秒后跑一轮，之后靠需求池目录监听；群头像不再自动改（2026-12-24 用户定）。
     this.startStageSync();
 
     const dispatcher = new lark.EventDispatcher({ loggerLevel: lark.LoggerLevel.error }).register({
@@ -399,8 +398,8 @@ export class FeishuTransport {
   }
 
   /**
-   * 阶段同步（群头像 + 状态播报）：`知识库/需求池` 下每个有 group_chat_id 的群，跟它所在阶段对齐头像，
-   * 阶段真变了再发状态播报。
+   * 阶段同步（状态播报）：`知识库/需求池` 下每个有 group_chat_id 的群，阶段真变了就发状态播报。
+   * 群头像不再由桥接自动改（2026-12-24 用户定），由主会话在阶段推进后主动设置。
    *
    * 触发方式只有两处（2026-12 用户要求删掉每 5 分钟轮询）：
    * 1. 启动后扫一次（`setTimeout` 一次性）：补桥接停机期间错过的变化；
@@ -411,25 +410,20 @@ export class FeishuTransport {
     this.stageSyncStarted = true;
     const tick = () => {
       // 防重入：启动扫描与目录监听可能同时撞上；上一轮未完时记 pending，
-      // 跑完再补一轮（不然两次并发会重复发状态播报、重复 PUT 头像）。
+      // 跑完再补一轮（不然两次并发会重复发状态播报）。
       if (this.groupAvatarTickBusy) {
         this.groupAvatarTickAgain = true;
         return;
       }
       this.groupAvatarTickBusy = true;
       const cwd = process.cwd();
-      const avatarDone = syncGroupStageAvatars(this, cwd).catch((error: unknown) => {
-        debugLog("feishu.group.avatar_sync_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-      // 状态播报与头像同一班车：都在「Pi 侧推进阶段」之后，桥接靠目录监听发现
+      // 状态播报：在「Pi 侧推进阶段」之后，桥接靠目录监听发现（群头像不再自动同步，由主会话主动设）
       const announceDone = syncStageAnnouncements(this, cwd).catch((error: unknown) => {
         debugLog("feishu.group.announce_sync_failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
-      void Promise.all([avatarDone, announceDone]).finally(() => {
+      void announceDone.finally(() => {
         // 需求草稿的过期清理：单文件、覆盖写，但放着不管会一直躺在 .pi/feishu 里误导人
         try {
           pruneExpiredDraft(cwd);
@@ -445,7 +439,7 @@ export class FeishuTransport {
         }
       });
     };
-    // 只跑一次：桥接重启后头像可能停在旧阶段，这一次把状态追平；之后靠目录监听。
+    // 只跑一次：桥接重启后可能漏掉停机期间的阶段变化，这一次把播报状态追平；之后靠目录监听。
     this.stageSyncBootTimer = setTimeout(tick, 60_000);
     this.stageSyncBootTimer.unref?.();
     // 阶段推进（kb_need_advance）发生在 Pi 侧，桥接拿不到事件：监听需求池目录，

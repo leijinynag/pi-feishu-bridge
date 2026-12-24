@@ -86,7 +86,7 @@ export async function provisionGroupsFor(
     setNeedGroupChat(brief.dir, created.chatId);
     // 新群立刻把拉群操作人设为管理员（机器人是群主，这时候才有权指定）
     const managed = await setGroupManagers(transport, created.chatId, [managerOpenId]);
-    // 新群立刻挂「分析中」头像，不用等 5 分钟那一轮同步
+    // 新群立刻挂「分析中」头像（桥接不再自动同步头像，建群这一步负责首次设置）
     if (await applyGroupStageAvatar(transport, created.chatId, "分析中", avatarCachePath(process.cwd()))) {
       setNeedAvatarStage(brief.dir, "分析中");
     }

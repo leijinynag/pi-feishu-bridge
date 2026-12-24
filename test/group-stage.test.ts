@@ -1,10 +1,11 @@
 /**
- * 群头像状态同步的纯逻辑用例（不联网、不真调飞书）。
- * 覆盖：阶段→图片映射、图片资源存在、幂等计划、需求池扫描过滤。
+ * 群头像设置的纯逻辑用例（不联网、不真调飞书）。
+ * 覆盖：阶段→图片映射、图片资源存在、缓存路径、PUT 回读校验、阶段快照。
+ * 自动扫池同步已去掉（2026-12-24）：头像由主会话在阶段推进时主动设（Skill feishu-collab §2.7）。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,27 +13,14 @@ import {
   AVATAR_STAGES,
   avatarAssetPath,
   avatarCachePath,
-  collectAvatarSyncItems,
   isAvatarStage,
   isGroupStage,
-  planAvatarUpdates,
   applyGroupStageAvatar,
   avatarKeyMatches,
   ensureGroupStageAvatar,
-  type AvatarSyncItem,
 } from "../src/feishu/group-stage.ts";
 
 const roots: string[] = [];
-
-function makePool(): string {
-  const base = mkdtempSync(join(tmpdir(), "pi-avatar-"));
-  roots.push(base);
-  const root = join(base, "需求池");
-  for (const stage of AVATAR_STAGES) {
-    mkdirSync(join(root, stage), { recursive: true });
-  }
-  return root;
-}
 
 /** 临时目录（供缓存文件等用） */
 function makeRoot(): string {
@@ -75,79 +63,12 @@ test("TC-POOL-25 六个阶段各有图片资源，且能定位到文件", () => 
   assert.equal(isAvatarStage("不存在"), false);
 });
 
-test("TC-POOL-26 幂等计划：只挑「头像阶段 ≠ 所在阶段」且有群的", () => {
-  const items: AvatarSyncItem[] = [
-    { dir: "/a", chatId: "oc_1", stage: "开发中", avatarStage: "分析中" },
-    { dir: "/b", chatId: "oc_2", stage: "开发中", avatarStage: "开发中" },
-    { dir: "/c", chatId: "oc_3", stage: "测试中" },
-    { dir: "/d", chatId: "", stage: "测试中" },
-  ];
-  const plan = planAvatarUpdates(items);
-  assert.deepEqual(
-    plan.map((item) => item.dir),
-    ["/a", "/c"],
-  );
-});
-
-test("TC-POOL-27 扫需求池：只收有 group_chat_id 的，坏文件跳过", () => {
-  const root = makePool();
-  writeManifest(join(root, "分析中", "R-1"), { id: "R-1", group_chat_id: "oc_a", avatar_stage: "分析中" });
-  writeManifest(join(root, "开发中", "R-2"), { id: "R-2", group_chat_id: "oc_b" });
-  writeManifest(join(root, "测试中", "R-3"), { id: "R-3" }); // 没建群
-  writeManifest(join(root, "待发布", "R-4"), { id: "R-4", group_chat_id: "" }); // 群已丢
-  mkdirSync(join(root, "测试中", "R-坏"), { recursive: true });
-  writeFileSync(join(root, "测试中", "R-坏", "manifest.json"), "{ 坏掉了", "utf8");
-
-  const items = collectAvatarSyncItems(root);
-  assert.deepEqual(
-    items.map((item) => item.chatId).sort(),
-    ["oc_a", "oc_b"],
-  );
-  assert.equal(items.find((item) => item.chatId === "oc_b")?.stage, "开发中");
-  // 只有 R-2 需要换头像
-  assert.deepEqual(
-    planAvatarUpdates(items).map((item) => item.chatId),
-    ["oc_b"],
-  );
-});
-
 test("TC-POOL-28 image_key 缓存落在工作区 .pi/feishu 下", () => {
   assert.equal(avatarCachePath("/w/x"), "/w/x/.pi/feishu/group-avatars.json");
 });
 
 // 2026-12-21 用户反馈「创建群聊后没有自动更新头像」：规划中目录的群也要进同步计划
 // （需求新建时就建群，任务停在规划中，之前规划中不在扫描范围，群一直是默认头像）
-test("TC-POOL-173 规划中目录的群也进头像同步，计划更新到规划中图", () => {
-  const root = makePool();
-  writeManifest(join(root, "规划中", "R-new"), { id: "R-new", group_chat_id: "oc_planning" });
-  const items = collectAvatarSyncItems(root);
-  const hit = items.find((item) => item.chatId === "oc_planning");
-  assert.ok(hit, "规划中的群应被扫到");
-  assert.equal(hit.stage, "规划中");
-  assert.ok(avatarAssetPath(hit.stage).endsWith("planning.png"));
-  assert.deepEqual(
-    planAvatarUpdates(items).map((item) => item.chatId),
-    ["oc_planning"],
-  );
-});
-
-// 2026-12-21 用户要求：已发布生产的也要把对应群聊头像更新为「已发布」
-test("TC-POOL-172 已发生产目录的群也进头像同步，计划更新到已发布", () => {
-  const root = makePool();
-  writeManifest(join(root, "已发生产", "R-old"), { id: "R-old", group_chat_id: "oc_released" });
-  const items = collectAvatarSyncItems(root);
-  const hit = items.find((item) => item.chatId === "oc_released");
-  assert.ok(hit, "已发生产的群应被扫到");
-  assert.equal(hit.stage, "已发生产");
-  assert.ok(avatarAssetPath(hit.stage).endsWith("released.png"));
-  assert.deepEqual(
-    planAvatarUpdates(items).map((item) => item.chatId),
-    ["oc_released"],
-  );
-});
-
-// TC-POOL-79：改群头像必须用 PUT（PATCH 实测 404，写了也白写），且改完要回读校验
-// TC-POOL-168：PUT 返回业务错误码（code != 0）不得当成功——SDK 的 request 不抛异常
 test("TC-POOL-79 applyGroupStageAvatar 用 PUT 更新群信息并回读校验", async () => {
   const calls: { url: string; method: string; data?: unknown }[] = [];
   const fakeTransport = {

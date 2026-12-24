@@ -8,18 +8,16 @@
  *    对不上就重设；本地运行态状态文件的 `avatar_stage` 只是记录，不再单独作判据（不写 manifest）；
  * 4. `PUT` 返回 `code=0` 不代表头像真生效（实测传一个不存在的 image_key 也返回 code 0，
  *    群头像会被飞书回退成默认表情图），所以设置完必须再 GET 校验一次，校验不过不写标记；
- * 5. 触发方式只有两处（2026-12 用户要求删掉每 5 分钟轮询）：transport 启动后扫一遍
- *    （`知识库/需求池/{规划中,分析中,开发中,测试中,待发布,已发生产}`，一次性）；
- *    以及监听需求池目录（`watchStageChanges`）：阶段真的变了立刻同步。
- *    已发生产也要换头像（2026-12-21 用户要求：上线后换成「已发布」图）；
- *    规划中建群同样要有头像（2026-12-21 用户反馈「创建群聊后没有自动更新头像」）。
+ * 5. **桥接不再自动同步群头像**（2026-12-24 苏文广定：去掉自动更新，改由主会话主动触发）：
+ *    桥接只在建群 / 撤销等 Pi 侧触发的动作里设头像（`collection-group`、`provision-groups`、`undo-notice`）；
+ *    阶段推进后的头像由主会话按 Skill `feishu-collab` §2.7 主动执行 `feishu_group.py avatar` 设置并回读。
+ *    `watchStageChanges` 仍保留，但只服务于状态播报（`syncStageAnnouncements`）。
+ *    已发生产头像图按 `AVATAR_STAGES` 保留，供 `feishu_group.py avatar` 上传缓存。
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debugLog } from "./debug.ts";
-import { poolRootForCwd } from "./pool-workspace.ts";
-import { readNeedRuntimeState, setNeedAvatarStage } from "./need-runtime-state.ts";
 import type { FeishuTransport } from "./transport.ts";
 
 /** 状态播报与建群用的四个推进阶段（`已发生产` 不发状态播报） */
@@ -231,22 +229,9 @@ export async function ensureGroupStageAvatar(
   return applyGroupStageAvatar(transport, chatId, stage, cacheFile, cache);
 }
 
-/** 一条待同步记录（纯数据，便于单测） */
-export type AvatarSyncItem = {
-  dir: string;
-  chatId: string;
-  stage: AvatarStage;
-  avatarStage?: string;
-};
-
-/** 纯函数：哪些需要换头像（阶段目录 ≠ 已记录的头像阶段） */
-export function planAvatarUpdates(items: AvatarSyncItem[]): AvatarSyncItem[] {
-  return items.filter((item) => item.chatId && item.avatarStage !== item.stage);
-}
-
-/** 扫一遍需求池，收集「有群且头像阶段与所在阶段不一致」的任务 */
-export function collectAvatarSyncItems(poolRoot: string): AvatarSyncItem[] {
-  const items: AvatarSyncItem[] = [];
+/** 需求池里带群的任务（`群 → 所在阶段`），供状态播报的目录监听比对快照用 */
+function collectPoolChatStages(poolRoot: string): { chatId: string; stage: AvatarStage }[] {
+  const items: { chatId: string; stage: AvatarStage }[] = [];
   for (const stage of AVATAR_STAGES) {
     const stageDir = join(poolRoot, stage);
     if (!existsSync(stageDir)) continue;
@@ -266,13 +251,7 @@ export function collectAvatarSyncItems(poolRoot: string): AvatarSyncItem[] {
         const data = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         const chatId = typeof data.group_chat_id === "string" ? data.group_chat_id : "";
         if (!chatId) continue;
-        const runtime = readNeedRuntimeState(dir);
-        items.push({
-          dir,
-          chatId,
-          stage,
-          avatarStage: typeof runtime.avatar_stage === "string" ? runtime.avatar_stage : undefined,
-        });
+        items.push({ chatId, stage });
       } catch {
         continue;
       }
@@ -282,44 +261,12 @@ export function collectAvatarSyncItems(poolRoot: string): AvatarSyncItem[] {
 }
 
 /**
- * 同步一轮：把每个阶段群的头像对齐到它当前状态对应的图。
- * 判据是飞书侧真实头像（不是 manifest 标记）：标记写脏、头像被回退成默认图都能自愈。
- * 返回 `{ updated, failed }`（updated 只统计「标记与阶段不一致且本次修好」的），供日志与单测断言。
- */
-export async function syncGroupStageAvatars(
-  transport: FeishuTransport,
-  cwd: string,
-): Promise<{ updated: number; failed: number }> {
-  const poolRoot = poolRootForCwd(cwd) ?? join(cwd, "知识库", "需求池");
-  if (!existsSync(poolRoot)) return { updated: 0, failed: 0 };
-  const items = collectAvatarSyncItems(poolRoot);
-  if (items.length === 0) return { updated: 0, failed: 0 };
-  const cacheFile = avatarCachePath(cwd);
-  const cache = readCache(cacheFile);
-  let updated = 0;
-  let failed = 0;
-  for (const item of items) {
-    const ok = await ensureGroupStageAvatar(transport, item.chatId, item.stage, cacheFile, cache);
-    if (ok) {
-      if (item.avatarStage !== item.stage) {
-        setNeedAvatarStage(item.dir, item.stage);
-        updated += 1;
-      }
-    } else {
-      failed += 1;
-    }
-  }
-  debugLog("feishu.group.avatar_synced", { checked: items.length, updated, failed });
-  return { updated, failed };
-}
-
-/**
  * 需求池当前的「群 → 阶段」快照（排序拼成一串，便于直接比较）。
  * 只有快照变了（需求目录换了阶段、或群换了）才值得重跑头像/播报同步；
  * 写文档、改设计稿会改 manifest，但不动阶段，不应该每次都触发 20 多个群的 GET。
  */
 export function stageSnapshot(poolRoot: string): string {
-  return collectAvatarSyncItems(poolRoot)
+  return collectPoolChatStages(poolRoot)
     .map((item) => `${item.chatId}\u0000${item.stage}`)
     .sort()
     .join("\n");

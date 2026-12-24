@@ -57,7 +57,7 @@ export type AskHistoryEntry = {
   chosen?: string;
 };
 
-type AskRecord = {
+export type AskRecord = {
   askId: string;
   key: string;
   questions: AskQuestion[];
@@ -262,6 +262,11 @@ export function registerAsk(
   };
   pendingAsks.set(askId, record);
   return record;
+}
+
+/** 列出当前所有未结算的提问（桥接重置时统一作废用） */
+export function listPendingAsks(): AskRecord[] {
+  return [...pendingAsks.values()];
 }
 
 export function getAsk(askId: string): AskRecord | undefined {

@@ -9,6 +9,7 @@ import {
   buildAskCard,
   cancelAskBySession,
   failAsk,
+  listPendingAsks,
   registerAsk,
   setAskCardMessage,
   type AskHistoryEntry,
@@ -23,6 +24,8 @@ import {
 } from "../../feishu/learn-approval.ts";
 
 export type ActiveRun = {
+  /** 发起该轮的会话 key（话题 / 群 / 私聊）；跨 key 抢占时用来判断是不是同一个轮次 */
+  key: string;
   session: AgentSession;
   runId?: string;
   stopped: boolean;
@@ -38,6 +41,11 @@ export type ActiveRun = {
 
 export class PiSessionTools {
   protected readonly activeRuns = new Map<string, ActiveRun>();
+  /**
+   * 按 sessionId 登记同一批轮次：话题 / 群 / 私聊可能指向同一个 Pi 会话，
+   * 只按 key 找会漏掉「旧轮是从另一个话题里跑起来的」这种情况。
+   */
+  protected readonly activeRunsBySession = new Map<string, ActiveRun>();
   /**
    * 发送「选择题」卡片的能力，由适配器注入（需要 transport，Runtime 层不直接碰飞书连接）。
    * 参数是当前会话 key 与卡片 JSON；返回卡片消息 ID（拿不到就不返回），
@@ -126,6 +134,23 @@ export class PiSessionTools {
       }
     }
     return canceled.length;
+  }
+
+  /**
+   * 把所有会话里挂着的选择题一起作废并刷成「已结束」卡片（桥接重置时用）。
+   * 返回被取消的条数。
+   */
+  protected async cancelAllPendingAsks(reason: string): Promise<number> {
+    const keys = new Set(listPendingAsks().map((record) => record.key));
+    let canceled = 0;
+    for (const key of keys) {
+      try {
+        canceled += await this.cancelPendingAsk(key, reason);
+      } catch {
+        // 单张卡刷失败不能挡住后面的会话
+      }
+    }
+    return canceled;
   }
 
   /**

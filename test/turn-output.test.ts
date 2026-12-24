@@ -15,7 +15,7 @@ test("飞书入站：真实轮次逐条绑定，hold 阻止增量，短定稿替
   const key = "group:c:thread:m";
   const seen: string[] = [], replies: string[] = [], updates: string[] = [];
   const session = { sessionId: "round", messages: [] as object[], prompt: async () => {
-    const turn = turns.get("round")!;
+    const turn = turns.get("round")!.output;
     assert.ok(Object.isFrozen(turn.origin));
     seen.push(turn.origin!.messageId);
     turn.hold = true;
@@ -56,8 +56,8 @@ test("同 ID 互斥、不同 ID 隔离；异常或重复清理不误删其他轮
   a.close();
   const next = openTurn("a", "cwd");
   a.close();
-  assert.equal(turns.get("a"), next.output);
-  assert.equal(turns.get("b"), b.output);
+  assert.equal(turns.get("a")!.output, next.output);
+  assert.equal(turns.get("b")!.output, b.output);
   next.close(); b.close();
   const runtime = new PiConversationRuntime(process.cwd()) as any;
   runtime.ensureSessionFresh = async () => ({ sessionId: "fail", messages: [], prompt: async () => { throw Error("模拟失败"); } });
@@ -76,10 +76,10 @@ test("后台唤醒：无增量及开卡未完成时均只发定稿，不沿用�
     const bg = externalOutput("w", "cwd");
     bg.begin(); ctl.begin("k", "agent_start");
     if (delayed) ctl.observeDelta("k", draft);
-    assert.equal(turns.get("w")!.origin, undefined);
-    turns.get("w")!.hold = true;
+    assert.equal(turns.get("w")!.output.origin, undefined);
+    turns.get("w")!.output.hold = true;
     assert.equal(bg.held(), true);
-    turns.get("w")!.finalText = "未推送";
+    turns.get("w")!.output.finalText = "未推送";
     await ctl.end("k", () => draft, bg.end());
     assert.deepEqual(sent, ["未推送"]);
     assert.equal(turns.has("w"), false);

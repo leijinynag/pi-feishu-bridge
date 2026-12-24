@@ -72,11 +72,8 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
     origin?: TurnOrigin,
   ) {
     // 生成中又收到新消息的处理策略（全局运行时配置 messageDelivery）：
-    // queue（默认）= 只排队等上一轮跑完；interrupt = 同时掰掉上一轮，让它快速收敛后再跑本轮。
-    // 关键：interruptActiveRun 用 void 发起（不 await）。本轮必须同步完成队列占位，
-    // 否则两条消息可能同时开跑，撞上 Pi 的 "Agent is already processing"。
+    // queue（默认）= 只排队等上一轮跑完；interrupt = 放弃旧任务，把旧卡片收干净后再跑本轮。
     const interrupt = this.isInterruptDelivery();
-    if (interrupt) void this.interruptActiveRun(key);
     const runTurn = async () => {
       let turn: ReturnType<typeof openTurn> | undefined;
       try {
@@ -89,9 +86,17 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
         debugLog("feishu.command.forwarded", { key, command: forwarded.split(/\s+/)[0] });
       }
       const session = await this.ensureSessionFresh(key);
-      turn = openTurn(session.sessionId, this.getWorkspace(key), origin);
-      const run: ActiveRun = { session, runId: status?.runId, stopped: false, status, onDelta, askHistory: [] };
+      // 抢占：不管旧轮是在哪个话题 / 哪种卡片里跑起来的，收到新消息就先把它停干净再开槽，
+      // 否则旧轮的卡永远停在运行中，新轮还会撞上它占着的槽（见 turn-output.ts 的代次表）。
+      if (interrupt) await this.preemptActiveRuns(session.sessionId, key);
+      turn = openTurn(session.sessionId, this.getWorkspace(key), origin, {
+        key,
+        preempt: interrupt,
+        hasLiveRun: (sessionId) => this.activeRunsBySession.has(sessionId),
+      });
+      const run: ActiveRun = { key, session, runId: status?.runId, stopped: false, status, onDelta, askHistory: [] };
       this.activeRuns.set(key, run);
+      this.activeRunsBySession.set(session.sessionId, run);
       // 实际轮到本次请求时再绑定，避免排队的卡片读到上一轮的进度。
       if (status?.setSubagentStatusSource) {
         if (this.independentSubagentCard()) {
@@ -142,6 +147,7 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
         try { unsub?.(); } catch {}
         run.onDelta = undefined;
         if (this.activeRuns.get(key) === run) this.activeRuns.delete(key);
+        if (this.activeRunsBySession.get(session.sessionId) === run) this.activeRunsBySession.delete(session.sessionId);
         // 记下 prompt 轮结束时间：迟到的空中增量不能算成外部唤醒轮（见 ExternalCardController 的孤儿增量守卫）
         this.externalCards.notePromptEnd(key);
         this.bridge?.endFeishuInput(session.sessionId);
@@ -149,6 +155,11 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
         this.exitFeishuTurn(key);
       }
       if (run.stopped) return;
+      // 被抢占的旧轮：槽已归新轮，卡片与定稿都不能再写
+      if (turn?.output.superseded) {
+        debugLog("feishu.prompt.superseded", { key });
+        return;
+      }
       // 会话没有新增消息 = 本轮没跑模型，上一轮的 assistant 文本必须丢弃；
       // 此时只有扩展 notify 的输出可用（只读命令如 /req 状态 全靠它）
       const grew = (session.messages?.length ?? 0) > baselineMessageCount;
@@ -182,8 +193,10 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
         this.afterSubagentTurn(key);
       }
     };
-    // 两种模式都排队：interrupt 已经同步发起了中断，上一轮会很快收敛，所以「排队」不会真的等很久
-    const next = this.previousTurn(key).then(runTurn).catch(async (error) => {
+    // queue 模式必须排队（等上一轮跑完）；interrupt 模式不排队 —— 抢占已经把旧轮掰掉了，
+    // 再排到它后面就是把「打断」退化成了「串行」。
+    const previous = interrupt ? Promise.resolve() : this.previousTurn(key);
+    const next = previous.then(runTurn).catch(async (error) => {
       const message = error instanceof Error ? error.message : String(error);
       debugLog("feishu.prompt.error", { key, error: message });
       // 错误也写进同一张卡；onReply 若已是 completeWithAnswer 会 no-op（status 非 running）
@@ -209,29 +222,53 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
   }
 
   /**
-   * 掰掉当前正在跑的那一轮：先标 stopped（它的 catch 据此静默收尾）、结束它的卡片，
-   * 再 abort —— 本轮会等队列上一轮收敛，所以这里不需要再 waitForIdle。
-   * 全程不抛错（调用处用 void 发起）。
+   * 收到新消息时放弃旧任务：按 sessionId 与 key 两个口径找出在跑的轮次（同一个轮次去重），
+   * 不论旧轮是从哪个会话 key（话题 / 群 / 私聊）发起的都停掉。全程不抛错。
    */
-  private async interruptActiveRun(key: string) {
-    const active = this.activeRuns.get(key);
-    if (!active) return;
-    debugLog("feishu.prompt.interrupted_by_new_message", { key, runId: active.runId });
-    active.stopped = true;
-    // 先取消挂着的选择题：session.abort() 不会解除 feishu_ask 的等待，
-    // 而选择题不自动超时，不取消的话那个 Promise 会一直挂着，暂停卡也一直停在「等你选择」
-    await this.cancelPendingAsk(key, "被新消息打断");
-    try {
-      await active.status?.stopImmediately("已被新消息打断");
-    } catch {}
-    try {
-      await active.session.abort();
-    } catch (error) {
-      debugLog("feishu.prompt.interrupt_abort_error", {
+  private async preemptActiveRuns(sessionId: string, key: string) {
+    const targets = new Set<ActiveRun>();
+    const sameKey = this.activeRuns.get(key);
+    if (sameKey) targets.add(sameKey);
+    const sameSession = this.activeRunsBySession.get(sessionId);
+    if (sameSession) targets.add(sameSession);
+    for (const run of targets) await this.stopActiveRun(run, "已放弃旧任务处理新消息");
+  }
+
+  /**
+   * 掰掉一个正在跑的轮次：先标 stopped（它的 catch 据此静默收尾）、取消挂着的选择题、
+   * 收掉卡片，再 abort 会话。
+   *
+   * 每一步都有超时护栏：旧轮可能卡在模型或飞书接口上，抢占链不能跟着一起挂死 ——
+   * 超时只记日志继续下一步；abort 没收敛就把会话强拆（下次 ensureSessionFresh 重开）。
+   */
+  private async stopActiveRun(run: ActiveRun, reason: string) {
+    const key = run.key;
+    debugLog("feishu.prompt.interrupted_by_new_message", {
+      key,
+      runId: run.runId,
+      sessionId: run.session.sessionId,
+      reason,
+    });
+    run.stopped = true;
+    await this.guardStep("cancel_ask", key, () => this.cancelPendingAsk(key, reason));
+    await this.guardStep("stop_card", key, () => Promise.resolve(run.status?.stopImmediately(reason)));
+    const aborted = await this.guardStep("abort", key, () => run.session.abort());
+    // abort 报错或超时 = 会话对象已不可信：强拆它，否则新轮会撞在 "Agent is already processing" 上
+    if (!aborted) await this.guardStep("dispose", key, () => this.disposeSessionAsync(key));
+  }
+
+  /** 抢占链上单步护栏：卡住只记日志并返回 false，不影响下一步 */
+  private async guardStep(step: string, key: string, action: () => Promise<unknown>): Promise<boolean> {
+    const outcome = await runWithTimeout(action);
+    if (!outcome.ok) {
+      debugLog("feishu.prompt.preempt_step_failed", {
         key,
-        error: error instanceof Error ? error.message : String(error),
+        step,
+        timedOut: outcome.timedOut,
+        error: outcome.error,
       });
     }
+    return outcome.ok;
   }
 
   /** 跨会话：只要有一个会话在生成就返回 true（安装漂移重启的保护伞） */
@@ -406,15 +443,32 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+/**
+ * 抢占链单步超时（ms）：模型 / 飞书接口卡住时，新消息不能被一起挂死。
+ * 三步各自 3 秒，最差 9 秒内必然走到新轮。
+ */
+const PREEMPT_STEP_TIMEOUT_MS = 3000;
+
+type StepOutcome = { ok: boolean; timedOut: boolean; error?: string };
+
+/** 跑一步并给一个上限：超时与报错都只是「没成功」，由调用方决定记什么日志 */
+async function runWithTimeout(factory: () => Promise<unknown>, timeoutMs = PREEMPT_STEP_TIMEOUT_MS): Promise<StepOutcome> {
   let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+  const started = Promise.resolve()
+    .then(factory)
+    .then(
+      (): StepOutcome => ({ ok: true, timedOut: false }),
+      (error): StepOutcome => ({
+        ok: false,
+        timedOut: false,
+        error: error instanceof Error ? error.message : String(error),
       }),
-    ]);
+    );
+  const expired = new Promise<StepOutcome>((resolve) => {
+    timer = setTimeout(() => resolve({ ok: false, timedOut: true }), timeoutMs);
+  });
+  try {
+    return await Promise.race([started, expired]);
   } finally {
     if (timer) clearTimeout(timer);
   }

@@ -21,7 +21,7 @@ import { createFeishuUiContext } from "./feishu-ui-context.ts";
 import { hasSubagentWork, type SubagentStatusView } from "../../feishu/subagent-status.ts";
 import { SubagentStatusCardController } from "../../feishu/subagent-status-card.ts";
 import { SubagentStatusMonitor } from "./subagent-status-bridge.ts";
-import { externalOutput } from "./turn-output.ts";
+import { externalOutput, invalidateTurns } from "./turn-output.ts";
 import { watchSessionBus } from "./pi-mcp-status.ts";
 import type { ConversationTimeouts, NewSessionNameResolver, RuntimeModel } from "../../feishu/runtime.ts";
 import { PiSessionTools, type ActiveRun } from "./pi-session-tools.ts";
@@ -293,6 +293,14 @@ export abstract class PiSessionHost extends PiSessionTools {
     this.sessions.clear();
     this.sessionFileStats.clear();
     this.queues.clear();
+    // 上一代在跑的轮次一律作废：只清 sessions/queues 的话，队列一空新轮立刻开跑，
+    // 撞上的就是旧轮还占着的槽（现象：0.0s 就报「已被占用」）。
+    this.activeRuns.clear();
+    this.activeRunsBySession.clear();
+    invalidateTurns("bridge reset");
+    // 内存里还挂着的选择题：卡片 ID 只在内存（没有持久化），重置时当场刷成「已结束」；
+    // 进程重启后留下的那张「等你选择」卡片无法再定位到消息 ID，故这层覆盖不到重启（见 docs/turn-preemption.md）。
+    void this.cancelAllPendingAsks("桥接已重置，这张提问卡片失效");
     this.state = { sessions: {}, models: {}, workspaces: {} };
   }
 

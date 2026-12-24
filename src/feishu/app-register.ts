@@ -3,6 +3,8 @@
  * 二维码打印到终端；提示信息通过 onNotify 回调交给调用方（Pi 用 TUI 通知）。
  */
 import qrcode from "qrcode-terminal";
+import { getRuntimeOverrides } from "./runtime-config.ts";
+import { ensureTlsTrust, tlsTrustNotice } from "./tls-trust.ts";
 import type { Domain } from "./types.ts";
 
 export type RegisteredFeishuApp = {
@@ -64,6 +66,7 @@ async function runRegister(options: {
 
 export async function registerFeishuApp(options?: { onNotify?: (text: string) => void }): Promise<RegisteredFeishuApp> {
   const notify = options?.onNotify ?? ((text: string) => console.log(text));
+  await preflightTlsTrust(notify);
 
   let result: RegisterResult;
   try {
@@ -84,4 +87,21 @@ export async function registerFeishuApp(options?: { onNotify?: (text: string) =>
     appSecret: result.client_secret,
     domain,
   };
+}
+
+/**
+ * 扫码注册前的 TLS 自检。
+ *
+ * **只在扫码注册入口跑**：企业自签根证书只影响 accounts.feishu.cn（扫码/换票），
+ * 普通环境不能因为这条自检在启动时多等 5 秒。`/config tlsSystemCa false` 可关掉自动修补。
+ * 自检任何异常都不阻断注册 —— 用户可能已经自己配了 `--use-system-ca`。
+ */
+async function preflightTlsTrust(notify: (text: string) => void): Promise<void> {
+  if (getRuntimeOverrides().tlsSystemCa === false) return;
+  try {
+    const notice = tlsTrustNotice(await ensureTlsTrust());
+    if (notice) notify(notice);
+  } catch {
+    // 自检本身失败就当没发生，不能挡住扫码注册
+  }
 }

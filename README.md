@@ -451,7 +451,7 @@ open.feishu.cn 官方文档 + `@larksuiteoapi/node-sdk` typed `vc.bot.*` + 一�
 /config clear all
 ```
 
-可热更新的范围仅包括 `groupPolicy`、`groupKeywords`、`groupAlsoOnReply`、`ignoreBotMessages`、`reactEmoji`、`language` 及流式展示参数；应用凭证、引用消息展开和连接方式不能通过聊天修改。
+可热更新的范围仅包括 `groupPolicy`、`groupKeywords`、`groupAlsoOnReply`、`ignoreBotMessages`、`reactEmoji`、`language` 及流式展示参数；应用凭证、引用消息展开和连接方式不能通过聊天修改。`tlsSystemCa`（默认 `true`）控制扫码注册前是否自动把系统 CA 并进 Node 默认 CA，见下方「企业环境」章节。
 
 ## 同一台机器多开（多工作区 / 多机器人）
 
@@ -524,6 +524,40 @@ cd ~/work/b && pi     # 工作区 B：直接用（各自机器人凭证写在各
     `crypto.timingSafeEqual`（先守长度差）。**SDK 内部比对不变**：sha1/sha256 签名比对仍是 SDK 里的
     非常量时间 `===`（不改 SDK 内部）；窗口内的重放未做 nonce/event_id 去重，介意者改用 WS 通道
     （`cardActionMode=ws`，不需要这两项）。
+
+## 企业环境：自签根证书 / `SELF_SIGNED_CERT_IN_CHAIN`
+
+**现象：只有扫码注册（登录换票）失败，日常收发消息正常。** 企业内网里飞书客户端 LSA 会把
+`accounts.feishu.cn` 劫持到内网地址，并用自签企业根证书（如 ByteDance LSA Root CA）现场签发证书。
+系统钥匙串信任它，Node 内置 CA 不信任 —— 于是走 `accounts.feishu.cn` 的扫码注册报
+`SELF_SIGNED_CERT_IN_CHAIN`（`self-signed certificate in certificate chain`），
+而走 `open.feishu.cn`（公网 DigiCert）的消息收发、卡片不受影响。很容易被误判成权限或应用配置问题。
+
+### 三条诊断命令（macOS）
+
+```bash
+dscacheutil -q host -a name accounts.feishu.cn    # 解析到内网地址（如 10.0.0.88）就是被劫持了
+openssl s_client -connect accounts.feishu.cn:443 -servername accounts.feishu.cn 2>/dev/null | grep -E "issuer|subject"
+ps -Ao pid,comm | grep lsa                       # 看到 /usr/local/bin/lsa 说明飞书 LSA 在跑
+```
+
+三者对上了（内网 IP + `LSA Root CA` 签发 + LSA 进程在跑）就是这个场景。
+
+### 两种修法（二选一）
+
+桥接在**扫码注册入口**会先探测一次 TLS：证书不被信任时自动把系统 CA 并进 Node 默认 CA 再重试
+（等价 `node --use-system-ca`，不改启动脚本、不重启进程），并在通知里说明。自动修补不适用于你的环境时：
+
+1. **Node >= 22.15 / 24（推荐）**：启动前 `export NODE_OPTIONS=--use-system-ca`
+2. **任意版本**：`export NODE_EXTRA_CA_CERTS=/path/to/corp-root-ca.pem`；macOS 导出企业根证书：
+   `security find-certificate -a -c "LSA Root CA" -p /Library/Keychains/System.keychain > corp-root-ca.pem`
+
+不想让桥接自动改进程 CA：`/config tlsSystemCa false` —— 只提示修法，不动 Node 默认 CA。
+
+### 别用的两个做法
+
+- **往 `NO_PROXY` 补飞书域名**：实测无效。劫持和自签证书发生在代理之外，`NO_PROXY` 全填了照样报证书错。
+- **`NODE_TLS_REJECT_UNAUTHORIZED=0`**：这是关掉全局证书校验，`client_secret` / `tenant_access_token` 全程裸奔，不要用。
 
 ## 常见问题
 

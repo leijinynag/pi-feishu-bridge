@@ -19,6 +19,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "streamPushIntervalMs",
   "messageDelivery",
   "subagentStatusCard",
+  "tlsSystemCa",
 ] as const;
 
 export type RuntimeConfigKey = (typeof RUNTIME_CONFIG_KEYS)[number];
@@ -45,6 +46,11 @@ export type RuntimeConfigView = {
   messageDelivery?: "queue" | "interrupt";
   /** 派发时的子代理人数状态卡：auto（默认）| off */
   subagentStatusCard?: "auto" | "off";
+  /**
+   * 扫码注册前是否自动把系统 CA 并进 Node 默认 CA（默认 true）。
+   * 企业自签根证书环境靠它修 `SELF_SIGNED_CERT_IN_CHAIN`；设 false 就只给修法提示、不动进程 CA。
+   */
+  tlsSystemCa?: boolean;
   [key: string]: unknown;
 };
 
@@ -108,7 +114,8 @@ export function parseRuntimeConfigValue(key: string, raw: string): ParseResult {
     case "groupAlsoOnReply":
     case "ignoreBotMessages":
     case "streamingReply":
-    case "userNameLookup": {
+    case "userNameLookup":
+    case "tlsSystemCa": {
       const b = parseBoolStrict(text);
       if (b === undefined) return { ok: false, error: `${key} 请使用 true/false/1/0` };
       return { ok: true, value: b };
@@ -260,6 +267,7 @@ export function formatRuntimeConfig(cfg: RuntimeConfigView, overrides?: RuntimeO
     `streamPushIntervalMs: ${cardUpdateInterval(cfg.streamPushIntervalMs)}${mark("streamPushIntervalMs")}`,
     `messageDelivery: ${cfg.messageDelivery ?? "queue"}${mark("messageDelivery")}`,
     `subagentStatusCard: ${cfg.subagentStatusCard ?? "auto"}${mark("subagentStatusCard")}`,
+    `tlsSystemCa: ${cfg.tlsSystemCa !== false}${mark("tlsSystemCa")}`,
     "",
     "修改: /config <key> <value>",
     "也可直接发 /delivery 弹卡片切换 messageDelivery",

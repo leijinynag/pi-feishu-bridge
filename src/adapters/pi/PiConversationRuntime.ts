@@ -85,10 +85,15 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
       if (forwarded.startsWith("/")) {
         debugLog("feishu.command.forwarded", { key, command: forwarded.split(/\s+/)[0] });
       }
-      const session = await this.ensureSessionFresh(key);
+      let session = await this.ensureSessionFresh(key);
       // 抢占：不管旧轮是在哪个话题 / 哪种卡片里跑起来的，收到新消息就先把它停干净再开槽，
       // 否则旧轮的卡永远停在运行中，新轮还会撞上它占着的槽（见 turn-output.ts 的代次表）。
-      if (interrupt) await this.preemptActiveRuns(session.sessionId, key);
+      if (interrupt) {
+        const preempted = await this.preemptActiveRuns(session.sessionId, key);
+        // 抢占链里 abort 不收敛会 disposeSessionAsync(key) 强拆会话缓存：同一个 key 下本地
+        // 这个引用已经废弃，必须重新取一份，否则新轮拿废弃会话去 prompt 直接撞墙。
+        if (preempted.disposed.has(key)) session = await this.ensureSessionFresh(key);
+      }
       turn = openTurn(session.sessionId, this.getWorkspace(key), origin, {
         key,
         preempt: interrupt,
@@ -225,13 +230,17 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
    * 收到新消息时放弃旧任务：按 sessionId 与 key 两个口径找出在跑的轮次（同一个轮次去重），
    * 不论旧轮是从哪个会话 key（话题 / 群 / 私聊）发起的都停掉。全程不抛错。
    */
-  private async preemptActiveRuns(sessionId: string, key: string) {
+  private async preemptActiveRuns(sessionId: string, key: string): Promise<{ disposed: Set<string> }> {
     const targets = new Set<ActiveRun>();
     const sameKey = this.activeRuns.get(key);
     if (sameKey) targets.add(sameKey);
     const sameSession = this.activeRunsBySession.get(sessionId);
     if (sameSession) targets.add(sameSession);
-    for (const run of targets) await this.stopActiveRun(run, "已放弃旧任务处理新消息");
+    const disposed = new Set<string>();
+    for (const run of targets) {
+      if (await this.stopActiveRun(run, "已放弃旧任务处理新消息")) disposed.add(run.key);
+    }
+    return { disposed };
   }
 
   /**
@@ -240,8 +249,10 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
    *
    * 每一步都有超时护栏：旧轮可能卡在模型或飞书接口上，抢占链不能跟着一起挂死 ——
    * 超时只记日志继续下一步；abort 没收敛就把会话强拆（下次 ensureSessionFresh 重开）。
+   *
+   * 返回是否强拆了该 key 的会话缓存 —— 调用方据此决定要不要重新取会话。
    */
-  private async stopActiveRun(run: ActiveRun, reason: string) {
+  private async stopActiveRun(run: ActiveRun, reason: string): Promise<boolean> {
     const key = run.key;
     debugLog("feishu.prompt.interrupted_by_new_message", {
       key,
@@ -254,7 +265,9 @@ export class PiConversationRuntime extends PiSessionCommands implements Conversa
     await this.guardStep("stop_card", key, () => Promise.resolve(run.status?.stopImmediately(reason)));
     const aborted = await this.guardStep("abort", key, () => run.session.abort());
     // abort 报错或超时 = 会话对象已不可信：强拆它，否则新轮会撞在 "Agent is already processing" 上
-    if (!aborted) await this.guardStep("dispose", key, () => this.disposeSessionAsync(key));
+    if (aborted) return false;
+    await this.guardStep("dispose", key, () => this.disposeSessionAsync(key));
+    return true;
   }
 
   /** 抢占链上单步护栏：卡住只记日志并返回 false，不影响下一步 */

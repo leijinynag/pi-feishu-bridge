@@ -268,3 +268,46 @@ test("resetMemory 把挂着的「等你选择」卡片就地刷成已结束", as
   assert.equal(painted[0].id, "om_ask");
   assert.match(painted[0].card, /提问已结束/);
 });
+
+test("interrupt：抢占强拆会话后，新轮必须重新取会话而不是复用已废弃引用", async () => {
+  const runtime = new PiConversationRuntime(process.cwd()) as any;
+  runtime.isInterruptDelivery = () => true;
+  const releaseA = deferred();
+  let fetches = 0;
+  const usedBySecond: string[] = [];
+  // 旧会话 abort 必然失败 → 抢占链会强拆这个 key 的会话缓存；本地引用随之作废
+  const staleSession = {
+    sessionId: "s-dispose",
+    messages: [] as object[],
+    abort: async () => {
+      throw new Error("abort failed");
+    },
+    prompt: async () => {
+      await releaseA.promise;
+    },
+  };
+  const freshSession = {
+    sessionId: "s-dispose",
+    messages: [] as object[],
+    abort: async () => {},
+    prompt: async () => {
+      usedBySecond.push("fresh");
+    },
+  };
+  // 前两次取会话都给旧的（模拟缓存里还是那一份），第三次才给新的 —— 只有重新取才算修好
+  runtime.ensureSessionFresh = async () => {
+    fetches += 1;
+    return fetches <= 2 ? staleSession : freshSession;
+  };
+  runtime.disposeSessionAsync = async () => {};
+
+  const first = runtime.prompt("k-dispose", "第一条", async () => {});
+  await waitFor(() => fetches === 1, "第一条取到会话");
+  const second = runtime.prompt("k-dispose", "第二条", async () => {});
+  await waitFor(() => usedBySecond.length === 1, "第二条用重新取到的会话跑起来");
+  assert.equal(fetches, 3, "强拆后必须重新 ensureSessionFresh 一次");
+
+  releaseA.resolve();
+  await Promise.all([first, second]);
+  assert.equal(turns.has("s-dispose"), false);
+});

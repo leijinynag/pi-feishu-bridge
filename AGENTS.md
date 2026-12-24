@@ -59,11 +59,8 @@ cd <工作区>/.pi/npm && npm install @suwenguang/pi-feishu-bridge@<ver> --no-au
 cd <工作区>/.pi/npm && npm install "git+https://github.com/suveng/pi-feishu-bridge.git#v<ver>" --no-audit --no-fund --legacy-peer-deps
 ```
 
-装完**必须重启桥接 daemon 才会生效**（跑着的是内存里的旧代码）：按 vkk 仓的
-`.pi/skills/feishu-bridge-restart/SKILL.md`，一条命令 `bash .pi/skills/feishu-bridge-restart/restart-bridge.sh 30`
-（延迟 + 脱离进程组 + 保险丝都在脚本里，别手写 kill）。
-重启后判据：`.pi/feishu/restart-trace.log` 出现 `延迟结束 → SIGTERM -> <pid> → 拉起 daemon → 结果: ✅` 四段，
-且 `~/.pi/agent/locks.json` 里 `ax-feishu-bridge.gateway.<appId>` 的 `status=connected`。
+装完**必须重启桥接 daemon 才会生效**（跑着的是内存里的旧代码）：重启只由用户在飞书私聊向机器人发送 `/restart`（有回复正在生成时 `/restart force`）完成；Agent 不执行本地重启脚本、不杀 daemon、不排延迟重启，只提示用户操作。桥接内置重启会保留会话上下文，并由 `restart.ts` + `scripts/restart-worker.mjs` 记录旧启动壳、按进程组回收旧 tail。
+重启后判据：`~/.pi/agent/locks.json` 中 `ax-feishu-bridge.gateway.<appId>` 的 `status=connected`、新 pid 启动时间晚于安装时间，飞书重启卡片显示已重启，`daemon.log` 无反复 `found existing owner`。
 
 ## 提交纪律
 

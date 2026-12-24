@@ -2,9 +2,13 @@
 import { debugLog } from "../../feishu/debug.ts";
 import type { TurnOrigin } from "../../feishu/runtime.ts";
 
+export type TurnKind = "user" | "background";
+
 export type TurnOutput = {
   readonly cwd: string;
   readonly origin?: Readonly<TurnOrigin>;
+  /** 轮次来源：后台唤醒（agent_start 起的无主轮）不能挡住用户新消息 */
+  readonly kind?: TurnKind;
   hold: boolean;
   finalText?: string;
   /** 已被新轮抢占 / 已被重置作废：本轮收尾不得再写卡片或定稿 */
@@ -38,6 +42,8 @@ export type OpenTurnOptions = {
   key?: string;
   /** 抢占：旧轮未结束也直接接管（旧 output 标 superseded），不抛错 */
   preempt?: boolean;
+  /** 轮次来源，缺省 user；background（网关唤醒）占用时会被用户轮次无条件让开 */
+  kind?: TurnKind;
   /** 同 sessionId 是否还有活着的运行轮；僵尸接管判定用（缺省当作没有活轮） */
   hasLiveRun?: (sessionId: string) => boolean;
 };
@@ -47,22 +53,42 @@ export function openTurn(id: string, cwd: string, origin?: TurnOrigin, opts: Ope
   const existing = turns.get(id);
   if (existing) {
     const ageMs = Date.now() - existing.startedAt;
-    // 僵尸槽：占着的人已经不在了（没有活着的 ActiveRun）且已经很久 —— 直接接管，别让用户等下次重启
-    const stale = ageMs > STALE_TURN_MS && !opts.hasLiveRun?.(id);
-    if (opts.preempt || stale) {
+    // 后台轮次让位（先做、做完就不再判占用）：agent_start 起的无主轮，开卡是异步的，
+    // agent_end 偶尔迟到甚至不来；这类槽不代表用户在等结果，用户新消息一律直接接管，
+    // 不排队、不报错。（2026-12-24 mac2 现场：后台轮次占槽不释放，群里 @机器人 秒失败）
+    const yieldsBackground = opts.kind !== "background" && existing.output.kind === "background";
+    if (yieldsBackground) {
       existing.output.superseded = true;
-      debugLog(opts.preempt ? "feishu.turn.preempted" : "feishu.turn.took_over_stale", {
+      turns.delete(id);
+      debugLog("feishu.turn.background_released", {
         sessionId: id,
         key: opts.key,
-        previousKey: existing.key,
         previousGeneration: existing.generation,
         ageMs,
       });
     } else {
-      throw new Error(`Pi 会话轮次身份缺失或已被占用：${describeHolder(id, existing, ageMs)}`);
+      // 僵尸槽：占着的人已经不在了（没有活着的 ActiveRun）且已经很久 —— 直接接管，别让用户等下次重启
+      const stale = ageMs > STALE_TURN_MS && !opts.hasLiveRun?.(id);
+      if (opts.preempt || stale) {
+        existing.output.superseded = true;
+        debugLog(opts.preempt ? "feishu.turn.preempted" : "feishu.turn.took_over_stale", {
+          sessionId: id,
+          key: opts.key,
+          previousKey: existing.key,
+          previousGeneration: existing.generation,
+          ageMs,
+        });
+      } else {
+        throw new Error(`Pi 会话轮次身份缺失或已被占用：${describeHolder(id, existing, ageMs)}`);
+      }
     }
   }
-  const output: TurnOutput = { cwd, origin: origin && Object.freeze({ ...origin }), hold: false };
+  const output: TurnOutput = {
+    cwd,
+    origin: origin && Object.freeze({ ...origin }),
+    kind: opts.kind ?? "user",
+    hold: false,
+  };
   const record: TurnRecord = { generation: ++lastGeneration, key: opts.key, startedAt: Date.now(), output };
   turns.set(id, record);
   return {
@@ -109,7 +135,7 @@ export function externalOutput(id: string, cwd: string) {
   let active: ReturnType<typeof openTurn> | undefined;
   return {
     begin() {
-      if (id && !turns.has(id)) active = openTurn(id, cwd);
+      if (id && !turns.has(id)) active = openTurn(id, cwd, undefined, { kind: "background" });
     },
     held: () => active?.output.hold,
     end() {

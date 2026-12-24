@@ -9,7 +9,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { PiConversationRuntime } from "../src/adapters/pi/PiConversationRuntime.ts";
-import { openTurn, turns } from "../src/adapters/pi/turn-output.ts";
+import { externalOutput, openTurn, turns } from "../src/adapters/pi/turn-output.ts";
 import { registerAsk, setAskCardMessage } from "../src/feishu/ask.ts";
 import { DEBUG_PI_LOG_PATH } from "../src/feishu/config.ts";
 
@@ -310,4 +310,34 @@ test("interrupt：抢占强拆会话后，新轮必须重新取会话而不是�
   releaseA.resolve();
   await Promise.all([first, second]);
   assert.equal(turns.has("s-dispose"), false);
+});
+
+test("后台轮次占着槽不释放时，用户新消息直接接管（mac2 现场：群里 @机器人 秒失败）", () => {
+  const mark = markLog();
+  // agent_start 起的无主轮：开卡异步，agent_end 迟到或不来 → 槽一直被它占着
+  const background = externalOutput("s-background", "cwd");
+  background.begin();
+  assert.equal(turns.get("s-background")!.output.kind, "background");
+
+  // 用户这条不能在 0.0s 甩「已被占用」，必须直接接管
+  const user = openTurn("s-background", "cwd", undefined, { key: "group:oc_x" });
+  assert.equal(user.output.kind, "user");
+  assert.equal(turns.get("s-background")!.generation, user.record.generation, "用户轮次必须拿到槽");
+  assertLoggedSince(mark, "feishu.turn.background_released");
+
+  // 后台轮次迟到的 end() 不能让用户轮的槽消失
+  background.end();
+  assert.equal(turns.get("s-background")!.generation, user.record.generation);
+  user.close();
+  assert.equal(turns.has("s-background"), false);
+});
+
+test("后台轮次不得抢占用户轮次，也不得抢占另一个后台轮次", () => {
+  const user = openTurn("s-bg-guard", "cwd", undefined, { key: "group:oc_y" });
+  const background = externalOutput("s-bg-guard", "cwd");
+  background.begin(); // 用户轮占着 → 后台轮不开
+  assert.equal(turns.get("s-bg-guard")!.output.kind, "user");
+  assert.equal(turns.get("s-bg-guard")!.generation, user.record.generation);
+  background.end();
+  user.close();
 });

@@ -65,25 +65,48 @@ function schema2Payload(createTime?: string, token = "vt") {
 
 let portSeq = 35000 + Math.floor(Math.random() * 2000);
 
+/**
+ * 起 webhook 服务器；端口被占（跨文件并发测试抢到同一个随机端口）就换下一个。
+ * 2026-12-25 CI 就因为 `EADDRINUSE 127.0.0.1:35568` 整次发版失败（flake，与代码无关）。
+ */
+async function startOnFreePort(
+  make: (port: number) => FeishuCardActionWebhook,
+): Promise<{ webhook: FeishuCardActionWebhook; port: number }> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const port = portSeq++;
+    const webhook = make(port);
+    try {
+      await webhook.start();
+      return { webhook, port };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await webhook.stop().catch(() => undefined);
+      if (!/EADDRINUSE/.test(message)) throw error;
+    }
+  }
+  throw new Error("webhook-replay: 连续 20 个端口都被占用，环境异常");
+}
+
 async function startWebhook(config: Record<string, unknown>) {
   const received: any[] = [];
-  const port = portSeq++;
-  const webhook = new FeishuCardActionWebhook(
-    {
-      appId: "cli_test",
-      appSecret: "secret",
-      domain: "feishu",
-      cardActionWebhookHost: "127.0.0.1",
-      cardActionWebhookPort: port,
-      cardActionWebhookPath: "/webhook/card",
-      ...config,
-    } as any,
-    async (action) => {
-      received.push(action);
-      return { toast: { type: "success", content: "ok" } };
-    },
+  const { webhook, port } = await startOnFreePort(
+    (candidate) =>
+      new FeishuCardActionWebhook(
+        {
+          appId: "cli_test",
+          appSecret: "secret",
+          domain: "feishu",
+          cardActionWebhookHost: "127.0.0.1",
+          cardActionWebhookPort: candidate,
+          cardActionWebhookPath: "/webhook/card",
+          ...config,
+        } as any,
+        async (action) => {
+          received.push(action);
+          return { toast: { type: "success", content: "ok" } };
+        },
+      ),
   );
-  await webhook.start();
   const post = async (payload: unknown, headers: Record<string, string> = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}/webhook/card`, {
       method: "POST",

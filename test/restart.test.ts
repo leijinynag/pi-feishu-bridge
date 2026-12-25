@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseBotCommand, getCommandList } from "../src/feishu/messages.ts";
@@ -273,4 +273,55 @@ test("TC-RESTART-12 回执卡片文案不泄露本地图片 markdown（避免卡
   assert.equal(body.includes("!["), false);
   // 结果文件里的内容只用于展示，不落库
   assert.ok(readFileSync(new URL("../src/feishu/restart.ts", import.meta.url), "utf8").includes("ackRestartIfPending"));
+});
+
+test("TC-RESTART-13 重启卡显示插件版本：老进程读盘 → 票据 → 新进程回填", async () => {
+  // 伪造装好的插件包结构：readCopyVersion 从 `<pkg>/.pi/extensions/feishu/index.ts` 反推包根
+  const root = mkdtempSync(join(tmpdir(), "feishu-restart-ver-"));
+  const pkgRoot = join(root, "node_modules", "@suwenguang", "pi-feishu-bridge");
+  mkdirSync(join(pkgRoot, ".pi", "extensions", "feishu"), { recursive: true });
+  writeFileSync(
+    join(pkgRoot, "package.json"),
+    JSON.stringify({ name: "@suwenguang/pi-feishu-bridge", version: "9.9.9" }),
+  );
+  const entry = join(pkgRoot, ".pi", "extensions", "feishu", "index.ts");
+  const paths = tempPaths();
+  const { transport, calls } = fakeTransport();
+  try {
+    const started = await requestRestart({
+      transport,
+      trigger: { messageId: "om_msg", chatId: "oc_chat" },
+      extensionPath: entry,
+      paths,
+      spawnWorker: () => ({ ok: true }),
+    });
+    assert.equal(started.ok, true);
+    assert.match(calls[0].card.elements[0].content, /版本：9\.9\.9/);
+    assert.equal(readRestartTicket(paths.ticketPath)?.extensionVersion, "9.9.9");
+
+    // 新进程按结果文件收尾：版本来自票据，而不是它自己那份 cwd 里的 package.json
+    writeFileSync(
+      paths.resultPath,
+      JSON.stringify({ version: 1, ok: true, at: Date.now(), elapsedMs: 1500, newPid: 4321 }),
+    );
+    const before = calls.length;
+    assert.equal(await ackRestartIfPending(transport, paths), true);
+    assert.equal(calls.length, before + 1);
+    const doneCard = calls[calls.length - 1].card;
+    assert.equal(doneCard.header.template, "green");
+    assert.match(doneCard.elements[0].content, /版本：9\.9\.9/);
+    assert.match(doneCard.elements[0].content, /耗时：1\.5s/);
+  } finally {
+    paths.cleanup();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("TC-RESTART-14 读不到 package.json 时不显示版本行（不出现 undefined）", () => {
+  // 注意 commitOf 输出的「代码版本：」也含「版本：」，行首锚定才能分辨
+  const versionLine = /(?:^|\n)版本：/;
+  const card = buildRestartCard({ stage: "done", commit: "abc123", elapsedMs: 900, at: Date.now() });
+  assert.equal(versionLine.test(card.elements[0].content), false);
+  const blank = buildRestartCard({ stage: "done", version: "   ", elapsedMs: 900, at: Date.now() });
+  assert.equal(versionLine.test(blank.elements[0].content), false);
 });

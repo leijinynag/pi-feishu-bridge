@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { ROOT_DIR, DAEMON_LOG_PATH } from "./config.ts";
 import { daemonSpec } from "./daemon-spec.ts";
 import { buildRestartCard } from "./cards.ts";
+import { readCopyVersion } from "./process-guard.ts";
 import { debugLog } from "./debug.ts";
 import { gatewayLockPath } from "./gateway-lock.ts";
 import type { FeishuTransport } from "./transport.ts";
@@ -47,6 +48,8 @@ export type RestartTicket = {
   resultPath: string;
   startedAt: number;
   commit?: string;
+  /** 重启后将要加载的插件包版本（老进程读盘上的 package.json，随票据交给新进程回报） */
+  extensionVersion?: string;
   triggerMessageId?: string;
   chatId?: string;
   cardMessageId?: string;
@@ -187,12 +190,14 @@ export async function requestRestart(options: RequestRestartOptions): Promise<{ 
   const spec = daemonSpec(options.extensionPath);
   const startedAt = Date.now();
   const commit = currentCommit(cwd);
+  // 版本必须现在（老进程还活着时）读盘：它描述的是新进程将要加载的那份代码
+  const extensionVersion = readCopyVersion(options.extensionPath);
 
   let cardMessageId: string | undefined;
   try {
     cardMessageId = await options.transport.replyCard(
       options.trigger.messageId,
-      buildRestartCard({ stage: "restarting", commit, at: startedAt }),
+      buildRestartCard({ stage: "restarting", commit, version: extensionVersion, at: startedAt }),
     );
   } catch (error) {
     return { ok: false, error: `重启卡片发送失败：${error instanceof Error ? error.message : String(error)}` };
@@ -210,6 +215,7 @@ export async function requestRestart(options: RequestRestartOptions): Promise<{ 
     resultPath: paths.resultPath,
     startedAt,
     commit,
+    extensionVersion,
     triggerMessageId: options.trigger.messageId,
     chatId: options.trigger.chatId,
     cardMessageId,
@@ -253,7 +259,7 @@ export async function ackRestartIfPending(transport: FeishuTransport, paths: Res
     clearRestartFiles(paths.ticketPath, paths.resultPath);
     if (!cardMessageId) return false;
     const card = result.ok
-      ? buildRestartCard({ stage: "done", commit: ticket?.commit, elapsedMs: result.elapsedMs, newPid: result.newPid, at: result.at })
+      ? buildRestartCard({ stage: "done", commit: ticket?.commit, version: ticket?.extensionVersion, elapsedMs: result.elapsedMs, newPid: result.newPid, at: result.at })
       : buildRestartCard({ stage: "failed", error: result.error || "未知错误", at: result.at });
     try {
       await transport.updateCard(cardMessageId, card);

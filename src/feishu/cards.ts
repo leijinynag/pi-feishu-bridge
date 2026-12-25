@@ -348,14 +348,17 @@ export function sharedCardConfig() {
  * 所以用户看到的是「重启中 → 已重启」，而不是两条互不相干的消息。
  */
 export type RestartCardState =
-  | { stage: "restarting"; commit?: string; at: number }
-  | { stage: "done"; commit?: string; elapsedMs?: number; newPid?: number; at: number }
+  /** version = 重启后将要加载的插件包版本（读磁盘上的 package.json） */
+  | { stage: "restarting"; commit?: string; version?: string; at: number }
+  | { stage: "done"; commit?: string; version?: string; elapsedMs?: number; newPid?: number; at: number }
   | { stage: "failed"; error: string; at: number }
   | { stage: "unknown"; at: number };
 
 export function buildRestartCard(state: RestartCardState) {
   const time = new Date(state.at).toLocaleTimeString("zh-CN", { hour12: false });
   const commitOf = (value?: string) => (value ? `\n代码版本：\`${escapeMarkdown(value)}\`` : "");
+  // 版本行只认非空串：读不到 package.json 时不占位，别显示「版本：undefined」
+  const versionOf = (value?: string) => (value && value.trim() ? [`版本：${escapeMarkdown(value.trim())}`] : []);
   if (state.stage === "restarting") {
     return {
       config: sharedCardConfig(),
@@ -365,6 +368,7 @@ export function buildRestartCard(state: RestartCardState) {
           tag: "markdown",
           content: [
             `开始时间：${time}`,
+            ...versionOf(state.version),
             "正在重载最新代码。会话上下文会保留，重启后可以直接接着聊。",
             "预计 2–4 秒；这段时间内发出的消息可能收不到，请等这张卡变成「已重启」再发。",
           ].join("\n") + commitOf(state.commit),
@@ -382,6 +386,7 @@ export function buildRestartCard(state: RestartCardState) {
           tag: "markdown",
           content: [
             `耗时：${seconds}${typeof state.newPid === "number" ? ` · pid ${state.newPid}` : ""}`,
+            ...versionOf(state.version),
             "会话上下文已保留，继续发消息即可。",
           ].join("\n") + commitOf(state.commit),
         },

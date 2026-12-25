@@ -418,6 +418,8 @@ export class ReplyCard implements ReplyCardSink {
       status,
       target: { replyToMessageId, chatId, replyInThread },
       transport: this.transport,
+      // CardKit 卡已把图内联进正文了（markdown 元件支持 image_key），别再单发一遍
+      skipPaths: this.cardkit?.inlinedImagePaths,
     });
     // 文档同理：靠原文里的 `[名称](路径)` 抽文件，卡片正文已降级成「（文件见下：…）」
     await flushLocalFiles({

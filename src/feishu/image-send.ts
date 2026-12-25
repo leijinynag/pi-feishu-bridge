@@ -213,6 +213,8 @@ export async function flushLocalImages(input: {
   target: ImageTarget;
   transport: LocalImageTransport;
   cwd?: string;
+  /** 已内联进卡片正文的绝对路径：同一张图不再单独发一遍 */
+  skipPaths?: Iterable<string>;
 }): Promise<number> {
   if (input.status === "failed") {
     // 失败轮次的正文不作数，图不发；但必须留一条可查记录，
@@ -227,7 +229,9 @@ export async function flushLocalImages(input: {
     }
     return 0;
   }
-  const refs = extractLocalImages(input.body, input.cwd ?? process.cwd());
+  const all = extractLocalImages(input.body, input.cwd ?? process.cwd());
+  const skip = input.skipPaths ? new Set(input.skipPaths) : undefined;
+  const refs = skip ? all.filter((ref) => !skip.has(ref.path)) : all;
   if (refs.length === 0) return 0;
   const picked = refs.slice(0, MAX_LOCAL_IMAGES_PER_TURN);
   debugLog("feishu.reply_card.local_images", { count: picked.length, total: refs.length });

@@ -9,7 +9,12 @@ import {
   type ReplyCardStatus,
 } from "./card-builder.ts";
 import type { ProgressStepDetail } from "./progress-note.ts";
-import { stripLocalImageMarkdown } from "./image-send.ts";
+import {
+  createImageUploader,
+  ensureInlineUploads,
+  inlineLocalImages,
+  type InlineImageUpload,
+} from "./image-inline.ts";
 import { stripLocalFileMarkdown } from "./file-send.ts";
 import { ElementTextChannel, ProgressChannel } from "./progress-channel.ts";
 import { byteLength } from "./progress-note.ts";
@@ -49,6 +54,10 @@ export type CardKitStreamOptions = {
   subagentsEnabled?: boolean;
   /** 记录本 bot 发出的消息 id（供 groupAlsoOnReply） */
   onOutboundMessageId?: (messageId: string) => void;
+  /** 正文里相对图片路径按哪个目录解析（默认 process.cwd()） */
+  cwd?: string;
+  /** 覆盖图片上传器（默认自己建一个 im/v1/images 上传器，测试注入用） */
+  imageUploader?: InlineImageUpload;
 };
 
 export class CardKitStream {
@@ -78,6 +87,11 @@ export class CardKitStream {
   private readonly onOutboundMessageId?: (messageId: string) => void;
   private readonly target: CardKitTarget;
   private readonly fallbackReply: (text: string) => Promise<void>;
+  /** 本地图片内联：正文里的 `![](/本地/路径.png)` 换成卡片 markdown 认的 image_key */
+  private readonly cwd: string;
+  private readonly imageUploader: InlineImageUpload;
+  /** 本卡已内联进正文的图片绝对路径（reply-card 用来跳过重复的单发图片消息） */
+  private readonly inlinedPaths: string[] = [];
 
   constructor(
     appId: string,
@@ -98,6 +112,11 @@ export class CardKitStream {
     this.title = options?.title;
     this.note = options?.note;
     this.subagentsEnabled = options?.subagentsEnabled === true;
+    this.cwd = options?.cwd ?? process.cwd();
+    this.imageUploader = options?.imageUploader ?? createImageUploader({
+      baseUrl: () => this.client.baseUrl(),
+      getToken: () => this.client.getToken(),
+    });
     const transport = {
       baseUrl: () => this.client.baseUrl(),
       cardId: () => this.cardId ?? undefined,
@@ -192,6 +211,8 @@ export class CardKitStream {
   append(delta: string): void {
     if (this.closed || this.failed || !delta) return;
     this.fullText += delta;
+    // 起上传但不 await：等图会卡住正文推送，图在下一帧（tick）自然带上
+    ensureInlineUploads(this.fullText, this.cwd, this.imageUploader);
     void this.startImmediately();
   }
 
@@ -199,7 +220,13 @@ export class CardKitStream {
     if (!text) return;
     if (replace || !this.fullText.trim() || text.length >= this.fullText.length) {
       this.fullText = text;
+      ensureInlineUploads(this.fullText, this.cwd, this.imageUploader);
     }
+  }
+
+  /** 本卡已内联进正文的图片绝对路径（累计） */
+  get inlinedImagePaths(): string[] {
+    return [...this.inlinedPaths];
   }
   /** 工具未结束时按刷新时刻计算运行耗时，完成后改用 Pi 实测。 */
   setProgressSource(source: (() => { title: string; body: string }) | undefined): void {
@@ -247,8 +274,13 @@ export class CardKitStream {
   }
 
   private safeText() {
-    // 本地图片/文件语法必须先降级：卡片只认 image_key，传本地路径会让整张卡更新被拒（200570）
-    return stripLocalFileMarkdown(stripLocalImageMarkdown(this.fullText));
+    // 本地图片先换 image_key（卡片 markdown 支持 `![hover](image_key)` 内联渲染）。
+    // 没拿到 key 的仍会降级成「（图片见下）」——传本地路径会让整张卡更新被拒（200570）。
+    const body = inlineLocalImages(this.fullText, this.cwd);
+    for (const path of body.inlined) {
+      if (!this.inlinedPaths.includes(path)) this.inlinedPaths.push(path);
+    }
+    return stripLocalFileMarkdown(body.text);
   }
 
   /** 关流错误属于整卡，立即停止本轮；其他错误不妨碍剩余元件独立更新。 */
